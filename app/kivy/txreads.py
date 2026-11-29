@@ -11,6 +11,7 @@ import re
 import time
 import urllib.request
 from urllib.parse import quote
+from . import chaindoor as DOOR
 from .config import K, disp
 from .policy import call_watch, kivy_pkgs, pkg_watch, policy_consts
 from .upstream import lend_post
@@ -81,12 +82,18 @@ def slip_for(a, b):
 _TXD, TXD_MAX = {}, 5000
 
 
-def tx_detail(digest):
+def tx_detail(digest, backup=False):
     """What a transaction did, read from the chain: who sent what to whom, fee, time (cached once it has landed)."""
     hit = _TXD.get(digest)
     if hit is not None:
         return json.loads(hit)
-    out = _tx_detail_read(digest)
+    try:
+        out = _tx_detail_read(digest)
+    except Exception:                                 # Sui GraphQL failed (not "not found")
+        t = DOOR.tx(digest) if backup and NET() == 'mainnet' else None
+        if not t:
+            raise
+        return _tx_shown(t)                           # backup=True (what the user is shown): a settled success from the gateway, never kept, never check 2's
     if isinstance(out, dict) and not out.get('error') and out.get('status') and out.get('time_utc'):
         if len(_TXD) >= TXD_MAX:
             for k in list(_TXD)[:TXD_MAX // 5]:   # the oldest fifth goes (dicts keep insertion order)
@@ -106,6 +113,11 @@ def _tx_detail_read(digest):
     shadow_note('tx', {'d': digest}, t)
     if not t or not t.get('effects'):
         return {'error': 'Not found on the chain yet — it can take a few seconds.'}
+    return _tx_shown(t)
+
+
+def _tx_shown(t):
+    """A transaction as Sui GraphQL shapes it -> what Kivy shows."""
     e = t['effects']
     norm = lambda x: re.sub(r'^0x0*', '0x', x or '')
     syms = {norm(v['type']): (sym, int(v['decimals'])) for sym, v in ecoins().items()}   # every coin Kivy knows (USDsui has 6 decimals, not the default 9 — 2026-10-26)
@@ -249,6 +261,7 @@ def swap_tx(addr, a, b, amt, min_out=0):
         unlisted = []                                 # Aftermath's route calls a program not on the allowlist: rebuild it, don't refuse (review H1 follow-up 2026-10-29)
         if not (chk.get('ok') is False and chk.get('route_fail')):
             kc = lend_post('/kind-calls', {'kind': kind}, timeout=20)
+            XW.kind_calls = (kind, kc) if kc.get('ok') else None   # the rest of this request reads the same kind from here (kind_calls)
             if kc.get('ok') and kc.get('calls'):
                 kt = {'commands': [{'MoveCall': c} for c in kc['calls']]}
                 unlisted = pkg_watch('/api/tx/swap', kt) or call_watch('/api/tx/swap', kt, {'swap'})   # + the call rules (2026-11-13)
@@ -266,6 +279,23 @@ def swap_tx(addr, a, b, amt, min_out=0):
         raise RuntimeError('no router could build this swap right now')
     res.update(swap_gas(chk, kind, res))
     return res
+
+
+# One build request decoded a plain swap's kind three times (review 2026-11-26, on a box with 2 CPUs): swap_tx's allowlist check of
+# Aftermath's route, the plan's fingerprint (check2.keep_fingerprint) and finish_build's call check. The builder's /kind-calls
+# answer (calls + shape; a decode, no network) is the same each time, so swap_tx leaves its answer on the request (XW is per
+# thread, and the answer is keyed by the kind itself: another kind — the Cetus backup's — is read afresh) and finish_build takes it
+# here, once, for both of its uses.
+def kind_calls(kind):
+    """The builder's /kind-calls answer for a plain swap's kind (swap_tx's, when this request read the same kind), or None when it
+    could not be read."""
+    got, XW.kind_calls = getattr(XW, 'kind_calls', None), None
+    if got and got[0] == kind and isinstance(got[1], dict):
+        return got[1]
+    try:
+        return lend_post('/kind-calls', {'kind': kind}, timeout=20)
+    except Exception:
+        return None
 
 
 def swap_gas(chk, kind, res):
@@ -450,3 +480,4 @@ from .perps import af_markets, af_post, perp_market  # noqa: E402
 from .journeys import coin_name, tx_err_plain  # noqa: E402
 from .chainreads import ADDR_RE, COINS, NET, base_units, cinfo, dec, ecoins, gql, prices, shadow_note  # noqa: E402
 from .lending import coin_px  # noqa: E402
+from .sends import XW  # noqa: E402

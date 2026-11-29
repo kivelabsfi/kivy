@@ -6,12 +6,17 @@ and tests that use them through server.py (S.name, kivy.seam) are unchanged."""
 # guarded / guard_info / withdraw_coverage are run by widget_reply, intent_ask and reply(); scam_warn by code_answer.
 # Imports: stdlib, settings, the earlier kivy modules and the leaf modules (config, patterns, intentwords) at the top;
 # the other reader modules at the END (they call each other in a cycle — see the note there).
+import itertools
 import math
 import re
 from . import amounts as AM
 from .config import disp
 from .intentwords import IF_Q_RE, QUESTION_RE
-from .patterns import SWAP_VERB_RE
+from .patterns import SWAP_VERB_RE, keep_names
+from . import perpacct as PERPACCT
+from . import perpslend as PERPSLEND
+from . import perpwords as PERPWORDS
+from .policy import payees_refusal
 
 
 # ── Read guard (review user-harm review 2026-10-29, P-1…P-33): ONE pre-pass before every reader ──
@@ -27,9 +32,61 @@ G_VERB = r"(?:swap|convert|trade|exchange|send|transfer|pay|give|lend|supply|dep
 G_VERB_RE = re.compile(r'\b%s\b' % G_VERB, re.I)
 G_SPOT_RE = re.compile(r'\b(?:swap|convert|exchange|send|transfer|pay|give|lend|supply|deposit|earn|withdraw|redeem|stake|unstake)\b', re.I)
 G_PERP_RE = re.compile(r'\b(?:long|short|perps?|perpetuals?|leverage|margin|collateral|aftermath|liquidat\w*)\b|\d\s*x\b', re.I)
+# a move told as the past, asked about afterwards or called off: nothing to sign, and the AI answers it whole (review 2, 2026-11-28: "i was
+# trying to withdraw 5 usdc from perps and send it to bob.sui but it failed" built the send again, as did "were you able to …?", "i was
+# going to … but changed my mind", "gave up trying to move …"; "did you withdraw …?", "the move from perps to navi didn't work" and "why did
+# my move from perps to navi fail" built on main too). Said at the start of a sentence:
+# "move the margin i was going to use to navi" is an order. G_IFQ: a question with an order in its "if" ("could i get it back if i lend my
+# perps usdc on navi" built "withdraw all from NAVI, deposit into perps"): no card; a yes / no one goes to the AI whole (G_IFQ_YN), while
+# "how much would i earn if i lend …" keeps its own answer.
+_G_LEAD = r"(?:^|[,;.!?:]\s*|\b(?:so|but|and|then|yesterday|earlier|today|tonight|last\s+night)\s+)\s*"
+G_PAST = (r"|^\s*(?:were|was|did|had|have|has)\s+(?:you|we|they|kivy)\b|^\s*(?:were|was|had)\s+i\b|^\s*(?:am|are)\s+(?:i|we)\s+(?:able|allowed)\s+to\b"
+          r"|%s(?:i|we)\s+(?:was|were|had\s+been)\s+(?:going|gonna|trying|planning|about|able|supposed|meant|hoping|wanting)\s+to\b"
+          r"|%s(?:i|we)\s+(?:(?:already|just)\s+)?(?:tried|wanted|meant|planned|intended|attempted|had)\s+to\b"
+          r"|%s(?:(?:i|we)\s+)?(?:gave|giving)\s+up\s+(?:on\s+)?(?:trying|moving|withdrawing|sending|lending)\b|\bchanged\s+(?:my|our)\s+minds?\b"
+          r"|\b(?:it|that|(?:the|my|our)\s+(?:tx|transaction|transfer|withdrawal|withdraw|send|move|deposit)(?:\s+(?:from|to|into|on|of|out\s+of)\s+(?:my\s+|the\s+)?[\w.#@-]+){0,3}"
+          r"|(?:(?:the|my|our)\s+)?(?:last|previous|first|earlier)\s+(?:one|try|attempt|time|tx|transaction|transfer|withdrawal|send|move|deposit))"
+          r"\s+(?:failed|errored|reverted|didn'?t\s+(?:work|go\s+through)|did\s+not\s+(?:work|go\s+through))\b"
+          r"|^\s*why\s+(?:did|didn'?t|wasn'?t|weren'?t|hasn'?t|haven'?t|can'?t|cannot|couldn'?t|won'?t|wouldn'?t)\b"   # (a past or refused move)
+          r"|^\s*why\s+(?:does|doesn'?t|is|isn'?t|was|has)\b[^?.!]*\b(?:fail\w*|work|go\s+through|went\s+through|revert\w*|stuck|arrive\w*|show\s+up|land\w*|error\w*)\b"
+          % (_G_LEAD, _G_LEAD, _G_LEAD))
+# an attempt told afterwards, wherever it is said (review 3, 2026-11-28): "tried to withdraw 5 usdc from perps and send it to bob.sui but nothing
+# happened", "this morning i tried to …", "i've been trying to …", "i kept trying to …", "i failed to …", "was trying to …" were refused only
+# because the source was cut at "to withdraw"; read whole, they built the send again
+_G_DONE_V = (r"(?:withdr[ae]w\w*|redeem\w*|remov\w*|pull\w*|tak\w*|took|mov\w*|send\w*|sent|transfer\w*|lend\w*|lent|deposit\w*|swap\w*|convert\w*"
+             r"|pay\w*|paid|put\w*|shift\w*|cash\w*|get\w*|got|unlend\w*)")
+G_PAST += (r"|\b(?:tried|attempted)\s+(?:to\s+)?%s\b|\b(?:been|kept|keep|keeps)\s+(?:on\s+)?(?:trying|attempting)\s+to\b|\bfailed\s+to\s+%s\b"
+           r"|\b(?:couldn'?t|could\s+not|(?:was|were)n'?t\s+able\s+to|(?:was|were)\s+(?:not\s+)?(?:un)?able\s+to)\s+%s\b"
+           r"|^\s*(?:was|were)\s+(?:trying|attempting|about|meaning|hoping|going|planning)\s+to\b|\b(?:i|we)\s+(?:was|were)\s+(?:trying|attempting)\s+to\b"
+           r"|\b(?:i|we)\s+almost\s+(?:withdrew|sent|moved|lent|swapped|deposited|transferred|paid|took)\b") % (_G_DONE_V, _G_DONE_V, _G_DONE_V)
+G_IFQ = r"|^\s*(?:could|can|would|will|do|does|is|are|should|how(?:\s+\w+){1,2}|what|when)\s+(?:i|we|it|you)\b[^,;.?]*\bif\s+(?:i|we)\b"
+# a move asked about or reported on afterwards — its status, a failure, "i did …" (review 3, 2026-11-28: "the withdraw 5 usdc from perps and
+# send it to bob.sui didn't work", "… failed", "did my … go through?", "is my move from perps to navi done", "was the … successful?", "status
+# of …", "why is my … still pending", "can you check if the … went thru", "how come the … failed" and "i did withdraw … yesterday" built the
+# move again: a send that did go through is paid twice). Nothing to sign, from code or the AI's plan tools (ai_only); a text answer (the
+# activity list) still comes (guard_info). G_STATUS: said anywhere. A failure or "went through" (G_STATUS_AFTER) counts after the move it is
+# about, in its sentence (status_report): "my trade failed, withdraw usdc from perps and lend it on navi", "… and if successful send it to …"
+# and "please stop anything that hasn't gone through; don't sell" are orders or talk, as "once it goes through" and "i'm done with perps" are.
+G_STATUS = (r"\bstatus\s+(?:of|on|for)\b|\bstatus\s*\?|\bwent\s+wrong\b"
+            r"|^\s*(?:did|is|was|were|has|had)\s+(?:the|my|our)\b|^\s*(?:did|has|had)\s+(?:it|that|this)\b"
+            r"|\b(?:i|we)\s+(?:already\s+|just\s+|actually\s+|definitely\s+)?did\s+(?:a\s+|an\s+|the\s+|my\s+|that\s+)?" + G_VERB + r"\b"
+            r"|\b(?:tx|txn|transactions?|transfers?|withdrawals?|withdraw|sends?|moves?|deposits?|swaps?|payments?|orders?|it|that)\b[^,;!?]{0,80}?"
+            r"(?:\b(?:is|was|are|were|been|got|gets|seems?|still|stays?|remains?)|'s)\s+(?:still\s+)?(?:stuck|pending)\b"
+            r"|\bdone\s*\?|\b(?:is|was|are|were)\s+(?:it|that|this|everything)\s+(?:already\s+|all\s+)?done\b")
+G_STATUS_RE = re.compile(G_STATUS, re.I)
+G_STATUS_AFTER_RE = re.compile(r"\b(?:failed|fails|failing|failure|errored|reverted|unsuccessful(?:ly)?|succeeded)\b"
+                               r"|(?<!\bif\s)(?<!\bonce\s)(?<!\bwhen\s)(?<!\bafter\s)(?<!\bunless\s)(?<!\buntil\s)\bsuccessful(?:ly)?\b"
+                               r"|\b(?:didn'?t|did\s+not|doesn'?t|does\s+not|hasn'?t|has\s+not|haven'?t|have\s+not|never)\s+(?:work(?:ed)?|go\s+(?:through|thru)"
+                               r"|went\s+(?:through|thru)|arrived?|land(?:ed)?|show(?:ed)?\s+up|come\s+(?:through|thru)|complete[d]?|confirm(?:ed)?|happen(?:ed)?"
+                               r"|clear(?:ed)?)\b|\b(?:went|gone)\s+(?:through|thru)\b|\bgo(?:es)?\s+(?:through|thru)\s*\?", re.I)
+_G_SAID = re.compile(r"\d|\.sui\b|\b0x|\b(?:usdc|usdt|sui|deep|wal|perps?|margin|aftermath|navi|suilend|ember|matrixdock|prime|wallet|it|them|money"
+                     r"|funds|everything|all|half)\b", re.I)   # the move said with what moves or where it goes ("my trade failed" says neither)
+G_PAST_RE = re.compile(G_PAST[1:], re.I)
+G_IFQ_YN_RE = re.compile(r"^\s*(?:(?:could|can|would|will|do|does|is|are|should)\s+(?:i|we|it|you)|how\s+(?:fast|long|soon|quickly)\s+(?:\w+\s+)?(?:i|we|it|you))\b"
+                         r"[^,;.?]*\bif\s+(?:i|we)\b", re.I)
 G_HYPO_RE = re.compile(r"^\s*(?:(?:please\s+)?(?:(?:can|could|would)\s+you\s+)?(?:explain|describe|summari[sz]e)|what\s+if|what\s+happens|what\s+would\s+happen|is\s+it\s+(?:a\s+)?(?:good|bad|smart|wise|safe|ok|okay|worth|better|risky)"
                        r"|would\s+it\s+be|(?:can\s+you\s+)?(?:guarantee|promise)|should\s+i|shall\s+i|do\s+you\s+think|did\s+i|have\s+i|was\s+it|suppose|imagine|hypothetically)\b"
-                       r"|^\s*i\s+(?:already\s+|just\s+)?(?:sent|swapped|lent|withdrew|deposited|bought|sold|transferred|staked|traded)\b", re.I)
+                       r"|^\s*i\s+(?:already\s+|just\s+)?(?:sent|swapped|lent|withdrew|deposited|bought|sold|transferred|staked|traded)\b" + G_PAST + G_IFQ, re.I)
 # a negation in any spelling ("don't", "won't", "can't", "shouldn't", "didn't", "do not", "never"); hygiene.norm_words has made a
 # phone's ’ into ' and "wont" into "won't" first (QA 2026-11-17, RDR-V6: "don’t swap…" and "i won't swap…" built the swap)
 G_NOT = r"(?:don'?t|dont|do\s+not|never|won't|will\s+not|can't|cannot|can\s+not|shouldn't|should\s+not|wouldn't|would\s+not|didn't|did\s+not|mustn't|must\s+not|couldn't|could\s+not)"
@@ -59,7 +116,9 @@ INFO_Q_RE = re.compile(r"\b(?:your|kivy'?s)\s+(?:own\s+)?(?:fee|charge|cut)\b|\b
                        r"|\bwould\s+(?:become|turn\s+into|arrive)\b|\b(?:just|only)\s+compare\b|\bcompare\s+only\b|\basking\s+for\s+a\s+number\b|\bnot\s+authori[sz]ing\b"
                        r"|\b(?:confirmed|went\s+through|still\s+not\s+through)\b|\bservice\s+charge\b|\bfree\s+on\s+(?:your|kivy'?s)\s+side\b|\b(?:would|will|does|do)\s+(?:kivy|you)\s+(?:take|keep|add)\s+(?:anything|something|a\s+cut|extra)\b|\b(?:i'?m|i\s+am)\s+not\s+(?:asking|looking|trying|going)\s+to\s+(?:buy|sell|trade|swap)\b", re.I)
 G_EXCEPT_RE = re.compile(r"\b(?:except|excluding|exclude|apart\s+from|other\s+than|besides|but\s+not|anywhere\s+but|everywhere\s+but|all\s+but|everything\s+but"
-                         r"|without|instead\s+of)\b|\bnot\b(?!\s+(?:enough|sure|yet|too|much|more|less|only|just)\b)|\b(?:don'?t|dont|do\s+not|never|won't|shouldn't|mustn't)\b", re.I)
+                         r"|without|instead\s+of)\b|\bnot\b(?!\s+(?:enough|sure|yet|too|much|more|less|only|just)\b)|\b(?:don'?t|dont|do\s+not|never|won't|shouldn't|mustn't)\b"
+                         # a market to keep away from ("avoid navi prime: withdraw 5 usdc …" offered only NAVI Prime: review 2, 2026-11-28)
+                         r"|\b(?:avoid(?:ing)?|skip(?:ping)?|stay(?:ing)?\s+away\s+from|steer(?:ing)?\s+clear\s+of)\s+(?:the\s+|my\s+)?(?:navi|suilend|ember|matrix\w*|prime|high\s*yield)\b", re.I)
 G_EXCEPT_OK = re.compile(r"\bbut\s+keep\s+(?:it|them)\b|\bwithout\s+(?:changing|moving|leaving)\b", re.I)
 G_KEEP_WD = re.compile(r"^\s*(?:withdraw|take\s+out|pull(?:\s+out)?|redeem|take)\b(?:(?!\b(?:and|then)\b)[^,;])*?\b(?:except|but\s+keep|leaving|leave|keeping)\s+\$?\s*\d", re.I)   # the withdrawal's own clause only (RDR-V9)
 G_USD_OF = re.compile(r'(?:\$\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:usd|dollars?|bucks)\b)\s+(?:(worth)\s+)?(?:(of)\s+)?(?:my\s+|the\s+)?([A-Za-z][A-Za-z0-9]{1,9})\b', re.I)
@@ -165,11 +224,29 @@ PROTO_STATE_RE = re.compile(r"\b(?:paused|pauses?|frozen|freezes?|halted|halts?|
                             r"|\b(?:navi|suilend|scallop|ember|aftermath|cetus|bluefin|sui|kivy)\s+(?:is\s+)?(?:down|offline|broken)\b", re.I)
 
 
-def ai_only(msg):
+def status_report(m0):
+    """A move asked about or reported on afterwards: G_STATUS anywhere, or a failure / "went through" after the move it is about."""
+    if not G_VERB_RE.search(m0):
+        return False
+    if G_STATUS_RE.search(m0):
+        return True
+    for f in itertools.islice(G_STATUS_AFTER_RE.finditer(m0), 8):   # (a long message: its first few)
+        s = re.split(r'[!?;\n]|\.(?!\S)', m0[:f.start()])[-1]   # its sentence up to there ("bob.sui" and "0.5" keep their dots)
+        v = G_VERB_RE.search(s)
+        if v and _G_SAID.search(s, v.end()):
+            return True
+    return False
+
+
+def ai_only(msg, status=True):
     """An idiom ("lend me your ears", "withdraw my application"), or a question asked in its own sentence after an order ("Lend
     0.24 SUI on NAVI. Will I still be able to withdraw while it's paused?"): the AI answers both parts — code builds nothing,
-    not even a choice card (a reviewer 1101, 2026-11-01)."""
+    not even a choice card (a reviewer 1101, 2026-11-01). status: a move's status or failure too (status_report)."""
     m0 = str(msg or '')
+    if status and status_report(m0):
+        return True
+    if (G_PAST_RE.search(m0) or G_IFQ_YN_RE.search(m0)) and G_VERB_RE.search(m0):   # a past, asked-after or called-off move, or "could i
+        return True                                   # get it back if i lend …" (G_PAST, G_IFQ)
     if AI_IDIOM_RE.search(m0) and not (SEND_VERB_RE.match(m0) and re.search(r'0x[0-9a-fA-F]{64}\b|\b[a-z0-9-]+\.sui\b|(?<![\w@])@[a-z0-9-]{2,}\b', m0, re.I)):
         return True                                   # "send 5 sui to bob.sui for a deep dive": an order with a recipient, not an idiom (review P-30)
     if '?' in m0 and AFTER_TX_RE.search(m0):          # "the preview showed more than the receipt — hidden charge?" (a reviewer 1103)
@@ -189,6 +266,143 @@ def ai_only(msg):
                for i, x in enumerate(sents))
 
 
+# A send to an address no one can own (2026-11-26 "refuse"): said here, before "the same address twice?", "two amounts — which
+# one?", "twice?" or a reader's own choice puts that address on a button that only leads to the same no (review 2026-11-26). Only a
+# full address (a short one like 0x6 is read by send_reply, which says what it is), never a coin type (0x…::…) or the "from" side.
+# A question about it ("can I send to 0x0…?", a "?" anywhere, step 1's patterns) is left as it was: the readers and the AI answer it.
+# The readers that build a card refuse the address again (policy.payee_refusal), so a sentence skipped here is still refused.
+PAYEE_HEX_RE = re.compile(r'(?<!\w)0x[0-9a-fA-F]{64}(?![0-9a-fA-F]|\s*::)')
+PAYEE_VERB_RE = re.compile(r'\b(?:send|transfer|pay|give|forward|move)\b', re.I)
+
+
+def payee_first(m0):
+    """The refusal for a send whose recipient is an address no one can own, or ''."""
+    if not PAYEE_VERB_RE.search(m0) or '?' in m0 or QUESTION_RE.search(m0) or G_HYPO_RE.search(m0) or G_NEG_RE.search(m0) \
+            or INFO_Q_RE.search(m0) or ADVICE_Q_RE.search(m0):
+        return ''
+    return payees_refusal((m.group(0), '') for m in PAYEE_HEX_RE.finditer(m0) if not re.search(r'(?i)\bfrom\s+$', m0[:m.start()]))
+
+
+# ── Times on a move (2026-11-27, follow-up B of the money-safety work, gaps 3c and 3d) ──
+# Kivy runs a move when it is approved, never later, and it can't hold money in place for a set time. A time said on the move or
+# perps order itself is a schedule: at the end of its clause ("withdraw 5 usdc from perps account 2000 tomorrow", "long sui $10 3x
+# tomorrow" built a card to sign now) or before the whole request ("tomorrow, move my perps usdc to navi"). A time in a clause of its
+# own ("…, i fly tomorrow") or after a reason word ("so i can trade tomorrow", "for rent tomorrow", "before tomorrow") is a reason: it
+# is built now, as typed. A hold on a move ("…, keep it 30 days", "… for a week") got the unclear "Only one step can take the rest";
+# holding what an order, swap or send leaves them ("swap 5 sui to usdc and hold it for a week") is their own plan, answered as
+# before. Both answers say so plainly and keep the request one tap away (a button with it without the time). A send's time has its
+# own answer (sends.py), with the same button.
+_LATER_V = re.compile(r"\b(?:withdraw\w*|redeem|remove|pull|move|shift|deposit|put|add|fund|top\s*up|lend|supply|park|cash\s+out|free\s+up"
+                      r"|take\b(?=.*\b(?:out|off|from)\b)|get\b(?=.*\b(?:out|back|off|from)\b))", re.I)
+_ORDER_V = re.compile(r"(?:go\s+)?(?:long|short|close|open|buy|sell|ape)\b", re.I)   # a perps order said first in its clause (only perps messages come here)
+_HOLD_PLAN = re.compile(r"\b(?:long|short|buy|sell|swap|convert|exchange|trade|send|transfer|pay|give|stake|unstake|open|close|ape|position)\b", re.I)
+_REASON = re.compile(r"\b(?:because|since|cause|cuz|coz|so|for|before|by|until|till|when|while|need|needs|want|wants|i|i'?m|i'?ll|i'?d|we|you|he|she|they)\b", re.I)
+_FILL_END = r"(?:[\s,.!]*\b(?:please|pls|plz|thanks|thank\s+you|thx|ty|kivy)\b)*[\s,.!]*$"
+_HOLD_FOR = r"(?:\d+|a|an|one|two|three|four|five|six|seven|eight|nine|ten|twelve|a\s+few|few|several|a\s+couple\s+of)\s+(?:days?|weeks?|months?|years?|hours?)"
+_HOLD_RE = re.compile(r"\b(?:keep|hold|leave|lock|freeze)\b(?:\s+(?:it|them|that|this|those|the\s+(?:money|usdc|rest|coins?)|my\s+\w+))?(?:\s+(?:there|lent|locked|in\s+there|on\s+\w+))?"
+                      r"\s+(?:for\s+)?(?:%s|(?:until|till|til)\s+\w+)\b" % _HOLD_FOR, re.I)
+_PLACE_AFTER = (r"(?:\s+(?:to|into|onto|from|out\s+of|off|on|in)\s+(?:my\s+|the\s+)?(?:perps?|perpetuals?|futures|aftermath|margin|navi|suilend|ember|matrixdock|prime|wallet)"
+                r"(?:\s+(?:account|main|prime|ember|matrixdock|market|high\s*yield))?)?")
+_ASK_LEAD = re.compile(r"^\s*(?:(?:please|pls|kivy|hey|ok|okay|so|now|just)\s+)*(?:i\s+(?:want|wanna|need|would\s+like)\s+to\s+|i'?d\s+like\s+to\s+|(?:can|could|would)\s+you\s+)?", re.I)
+_HEDGE = re.compile(r"\b(?:maybe|perhaps|probably|thinking\s+(?:of|about)|wondering|in\s+theory|whether|might|considering|not\s+sure)\b", re.I)
+_AT_HOUR = r"at\s+(?:[01]?\d|2[0-3])(?::[0-5]\d)?(?![\d.:])"   # "withdraw my perps usdc at 9": a time on a move (on an order it is a price)
+_CLAUSE = re.compile(r"\s*(?:[,;!?]|\.(?!\d)|\band\s+then\b|\bthen\b|\band\b)\s*", re.I)
+
+
+def _when():
+    return r'(?:%s)(?:\s+(?:morning|afternoon|evening|night))?' % LATER_RE.pattern   # (LATER_RE is imported at the end: read when called)
+
+
+def later_step(t):
+    """The time phrase that schedules a move or a perps order ("withdraw 5 usdc from perps tomorrow", "tomorrow, withdraw …", "long sui
+    $10 3x tomorrow"), or ''."""
+    t = str(t or '')
+    m = re.match(r'\s*(%s)\s*,?\s*' % _when(), t, re.I)
+    if m and (_LATER_V.match(t[m.end():]) or _ORDER_V.match(t[m.end():])):
+        return m.group(1)
+    for cl in re.split(r'[,;!?]|\.(?!\w)', t):        # (a name's dot is no clause end: "… send it to bob.sui tomorrow")
+        steps = re.split(r'\b(?:and|then)\b', cl)
+        # the time at the end of its clause ("withdraw my perps usdc and swap it to sui tomorrow"), or of a step that "and" / "then" goes
+        # on from ("… from perps tomorrow and send it to bob.sui" was built now: review 2, 2026-11-28). A send said alone has its own
+        # answer (sends.py); a send inside a chain never reaches it ("withdraw 5 usdc from perps and send it to bob.sui tomorrow")
+        for part in [cl] + steps[:-1]:
+            part = _ASK_LEAD.sub('', part)            # "i want to withdraw … tomorrow" asks; "i'll withdraw it next week" is their own plan
+            w = re.search(r'(%s|%s)%s%s' % (_when(), _AT_HOUR, _PLACE_AFTER, _FILL_END), part, re.I)   # (its place may follow: "… tomorrow from perps")
+            hour = bool(w) and bool(re.match(_AT_HOUR + r'\s*$', w.group(1), re.I))
+            if hour and re.search(r'\b(?:take[\s-]*profit|tp|stop[\s-]*loss|stop|sl|limit|trigger|target|price|liquidat\w*)\s*$', part[:w.start()], re.I):
+                continue                              # "take profit at 3" / "stop loss at 9": a price on an order, not a time (follow-ups A + B merged, 2026-11-28)
+            v = (_LATER_V.search(part[:w.start()]) or (not hour and _ORDER_V.match(part[:w.start()]))) if w else None
+            if v and not _REASON.search(part[:w.start()]) and not (len(steps) == 1 and re.search(r'\b(?:send|transfer|pay|give)\b', part, re.I)):
+                return w.group(1)
+    return ''
+
+
+def _tidy(t):
+    """A request with a part cut out, read cleanly: no space before a comma, no comma twice ("…to navi, , and send…")."""
+    t = re.sub(r'([,;])(?:\s*[,;])+', r'\1', re.sub(r'\s+([,;])', r'\1', t))
+    return ' '.join(re.sub(r'(?:\s*(?:,|;|\band\s+then\b|\bthen\b|\band\b))+\s*$', '', t.strip(), flags=re.I).split()).strip(' ,.;')
+
+
+@keep_names
+def without_time(t, hour=''):
+    """The request without its time words, as typed: "withdraw 5 usdc from perps tomorrow" -> "withdraw 5 usdc from perps". Names are
+    held back first: "… send it to tonight.sui" kept only ".sui" (review 2026-11-27). hour: an "at 9" later_step read as the time
+    (its last place in the request goes too)."""
+    t = re.sub(r'\s*,?\s*(?:%s)' % _when(), ' ', str(t or ''), flags=re.I)
+    if hour and re.match(_AT_HOUR + r'$', hour, re.I):
+        t = re.sub(r'(?is)^(.*)\s*,?\s*\b%s(?![\d.:])' % re.escape(hour), r'\1 ', t, count=1)
+    return _tidy(t)
+
+
+def now_button(ask):
+    """The move now, one tap away; a perps move keeps the account this request uses (the choice card's "… on perps account #N")."""
+    if PERPACCT.current() and re.search(r'\b(?:perps?|perpetuals?|futures|aftermath|margin)\b', ask, re.I):
+        ask = '%s on perps account #%s' % (ask, PERPACCT.current())
+    return {'type': 'choose', 'options': [{'label': 'Do it now', 'sub': ask[:80], 'ask': ask}]}
+
+
+def later_reply(ask):
+    """The schedule answer (the same words as for spot moves, with this request as the example), and the request now on a button."""
+    text = ("Kivy doesn't run automatic, repeating or if-this-then-that moves — every transaction waits for your own approval in your wallet, "
+            "and runs right then. Say the move you want now (e.g. \"%s\") and I'll prepare it." % ask)
+    ok = ask and (_LATER_V.search(ask) or _ORDER_V.match(_ASK_LEAD.sub('', ask))) and not later_step(ask)
+    return dict({'text': text}, **({'widget': now_button(ask)} if ok else {}))
+
+
+def hold_step(t):
+    """The clause that holds money for a set time after a move ("keep it 30 days", "leave it there until june", "take my usdc out of
+    perps for a week"), or ''. A hold on what an order, swap or send leaves ("long sui $10 3x and hold it for a week", "swap 5 sui to
+    usdc and hold it", "send 5 usdc to bob.sui and keep the rest for a week") is their own plan, and a hold with no move ("keep my
+    margin until tomorrow") moves nothing: '' for both, answered as before (review 2026-11-27)."""
+    cls = _CLAUSE.split(str(t or ''))
+    for i, cl in enumerate(cls):
+        held = _HOLD_RE.match(re.sub(r'(?i)^\s*(?:(?:please|pls|just|also|now)\s+)*', '', cl))   # asked ("keep it 30 days"), not "i'll keep it…"
+        if held or (_LATER_V.search(cl) and re.search(r'\bfor\s+(?:the\s+next\s+)?%s%s' % (_HOLD_FOR, _FILL_END), cl, re.I)):
+            own = next((c for c in reversed(cls[:i]) if _LATER_V.search(c) or _HOLD_PLAN.search(c)), '') if held else cl   # the step it holds
+            return cl if _LATER_V.search(own) and not (_HOLD_PLAN.search(own) or _HOLD_PLAN.search(cl)) else ''
+    return ''
+
+
+@keep_names
+def _without_hold(t):
+    """The request without its hold, as typed (names held back): "…, keep it 30 days" goes as a clause, "… for a week" as words."""
+    cl = hold_step(t)
+    if re.search(r'(?i)^\s*(?:(?:please|pls|just|also|now)\s+)*(?:keep|hold|leave|lock|freeze)\b', cl):   # "…, keep it 30 days": the clause goes
+        i = t.find(cl)
+        return _tidy((t[:i] + t[i + len(cl):]) if i >= 0 else '')
+    return _tidy(re.sub(r'\s*\bfor\s+(?:the\s+next\s+)?%s' % _HOLD_FOR, '', t, flags=re.I))   # "take my usdc out of perps for a week"
+
+
+def hold_reply(t):
+    """Kivy can't hold money for a set time: said plainly, with the move itself (the request without the hold) on a button."""
+    ask = _without_hold(t)
+    lends = re.search(r'\b(?:lend|supply)\b|\b(?:to|into|onto|on|in)\s+(?:the\s+)?(?:navi|suilend|ember|prime|matrixdock|high\s*yield)\b', ask, re.I)   # it ends lent
+    text = "Kivy can't hold money for a set time: " + ("lending has no fixed term — Kivy lends now at the market's current rate, and you can withdraw any time."
+                                                      if lends else "a move runs when you approve it, and the money then stays where it is until you move it again.")
+    ok = ask and _LATER_V.search(ask) and not hold_step(ask) and not later_step(ask)
+    return dict({'text': text + (' Do the move now?' if ok else '')}, **({'widget': now_button(ask)} if ok else {}))
+
+
 def read_guard(msg, address):
     m0 = str(msg or '')
     sw = scam_warn(m0)
@@ -204,7 +418,7 @@ def read_guard(msg, address):
         return GUARD_AI                               # cards only, never a card to sign (2026-11-10)
     if STORY_RE.search(m0) and (money or re.search(r'\d', m0)):
         return {'text': SCAM_WARN} if re.search(r'\b(?:scam\w*|impersonat\w*|red\s+flags?|phish\w*|fake\s+support|recovery\s+wallet)\b', m0, re.I) else GUARD_AI
-    if ai_only(m0):
+    if ai_only(m0):                                   # (a move's status too: before any rewrite or choice below)
         return GUARD_AI
     if money and AM.long_address(m0):                 # an address over 64 characters is never cut to its first 64 (R3, 2026-11-15)
         return {'text': AM.long_address(m0)}
@@ -235,8 +449,25 @@ def read_guard(msg, address):
     if fx and any(_gcoin(w) for w in re.findall(r'[A-Za-z][A-Za-z0-9]{1,9}', m0[fx.end():])):   # "฿12 of my SUI" was read as 12 SUI (a reviewer 1103)
         return {'text': 'Kivy reads amounts in coins or US dollars only, so I can\'t convert "%s". Say it in US dollars or in coins — e.g. "swap $1 of SUI to USDsui" '
                         'or "swap 0.5 SUI to USDsui".' % fx.group(0).replace(' worth', '').replace(' of', '').strip()}
+    # a time on a perps move or order, or a hold for a set time after a move (2026-11-27): said, the request one tap away. Before the
+    # money-verb gate: "take my usdc out of perps for a week" moves money with a verb that list lacks. A question, "don't …" / "what
+    # if …" and a reminder keep their own answers, and a send to an address no one can own is refused first, never put on a button
+    # (review 2026-11-27). (Spot moves keep the time-word rule in step 3.)
+    if G_PERP_RE.search(m0) and not QUESTION_RE.search(m0) and not AUTO_RE.search(m0) \
+            and not (G_HYPO_RE.search(m0) or G_NEG_RE.search(m0) or INFO_Q_RE.search(m0) or ADVICE_Q_RE.search(m0)):
+        timed = later_step(m0)
+        held = '' if timed else hold_step(m0)
+        v0 = _LATER_V.search(m0) or re.search(r'\b' + _ORDER_V.pattern, m0, re.I)
+        if (timed or held) and v0 and _HEDGE.search(m0[:v0.start()]):   # "maybe / wondering whether to withdraw my perps usdc tomorrow": a
+            return GUARD_AI                           # musing, never "Do it now" (review 2, 2026-11-28); the AI answers
+        if timed or held:
+            why = payee_first(m0)
+            return {'text': why} if why else later_reply(without_time(m0, timed)) if timed else hold_reply(m0)
     if not money:
         return None
+    why = payee_first(m0)                             # a send to an address no one can own: refused before any question or choice below
+    if why:                                           # offers it on a button (review 2026-11-26)
+        return {'text': why}
     perp = bool(G_PERP_RE.search(m0))
     if re.search(r'\b(?:send|transfer|pay|give)\b', m0, re.I):   # the same address twice paid it once and dropped the rest (2026-11-03)
         rcs = [x.lower() for x in re.findall(r'0x[0-9a-fA-F]{64}\b|(?<![\w.])@?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.sui\b', m0, re.I)]
@@ -359,6 +590,9 @@ def read_guard(msg, address):
                 'widget': {'type': 'choose', 'options': [{'label': tot, 'ask': tot}, {'label': once, 'ask': once}]}}
     two = AM.unsure(m0) or AM.two_sided(m0) or AM.conflict(m0) or AM.clause_conflict(m0) or AM.modified(m0)   # "send 5-10 usdc", "long btc $10 and $500": which one? never the first (R2,
                                                       # 2026-11-15); round 2: "1.000 sui" (1 or 1000?), two amounts in one clause of a multi-step request
+    nd = MKTSLOT.blank(m0) if two else m0             # one of the two was a number of the order's market name: "long nikkei 225 10 usdc 2x"
+    if nd != m0 and not (AM.unsure(nd) or AM.two_sided(nd) or AM.conflict(nd) or AM.clause_conflict(nd) or AM.modified(nd)):
+        two = None                                    # is a $10 order, never "225 USDC or 10 USDC?" (2026-11-26)
     if two:
         return two
     if re.match(r'^\s*(?:send|transfer|pay|give)\b', m0, re.I) and re.search(r'\bto\s+(?:myself|me|my\s+own\s+(?:wallet|address|account)|this\s+(?:same\s+)?wallet)\s*[.!?]*$', m0, re.I):
@@ -391,7 +625,7 @@ def read_guard(msg, address):
         return {'text': 'That is %s to %s — pick two different coins, e.g. "swap 1 SUI to USDC".' % (disp(_gcoin(sc.group(1))), disp(_gcoin(sc.group(1))))}
     # 2c. "withdraw 25% of my sSUI (as SUI)": a share of the ONE position holding that coin, said back as units (crashed on '25%', 2026-10-31)
     pw = re.match(r'^\s*(?:withdraw|redeem|take\s+out)\s+(\d+(?:\.\d+)?)\s*%\s+(?:of\s+)?(?:my\s+|the\s+)?([A-Za-z][A-Za-z0-9]{1,9})\b(.*)$', m0, re.I)
-    if pw and address and 0 < float(pw.group(1)) <= 100 and _gcoin(pw.group(2)):
+    if pw and address and 0 < float(pw.group(1)) <= 100 and _gcoin(pw.group(2)) and not PERPSLEND.taken_from(m0):   # "50% of my usdc from aftermath" is a share of the margin (2026-11-25)
         c = _gcoin(pw.group(2))
         try:
             pos = lend_positions(address) or {}
@@ -404,6 +638,9 @@ def read_guard(msg, address):
             return {'_rewrite': 'withdraw %s %s%s' % (units, c, pw.group(3)),
                     '_say': 'Read %s%% of your %s as %s %s.' % (num_plain(float(pw.group(1))), disp(c), units, disp(c))}
     # 3. conditions / limit prices / terms on spot moves (P-17) — perps have real limit orders, so they keep theirs
+    if perp and not QUESTION_RE.search(m0) and PERPSLEND.timed(m0):   # perps USDC into lending has none either: "… once rates go above 8%" lent 8% of it (2026-11-25)
+        return {'text': "Kivy doesn't run automatic, repeating or if-this-then-that moves — every transaction waits for your own approval in "
+                        "your wallet, and runs right then. Say the move you want now (e.g. \"move 5 usdc from perps to navi\") and I'll prepare it."}
     if not perp and not QUESTION_RE.search(m0):
         if (G_COND_RE.search(POLITE_RE.sub(' ', m0)) or AUTO_RE.search(POLITE_RE.sub(' ', m0))) and COND_Q_RE.search(m0):
             return GUARD_AI
@@ -417,6 +654,8 @@ def read_guard(msg, address):
                                                                                  r'|\b(?:rate|apy|apr|yield)\s+(?:is\s+|goes\s+|stays\s+)?(?:above|over|below|under|at\s+least)\b', m0, re.I):
             return {'text': 'Lending has no fixed term and no rate you can set: Kivy lends now at the market\'s current rate, and you can withdraw any time. '
                             'Say "lend 5 USDC on NAVI" to lend now, or ask "best rate for USDC" to compare.'}
+        if hold_step(m0):                             # "withdraw my usdc from navi, keep it 30 days" (2026-11-27; perps moves: before the gate)
+            return hold_reply(m0)
     # 13. perps margin is USDC only (P-16)
     dm = re.match(r'^\s*(?:deposit|add|fund|top\s*up|put|move)\s+(?:(\d+(?:\.\d+)?|all|half|max)\s+)?(?:of\s+)?(?:my\s+)?([A-Za-z][A-Za-z0-9]{1,9})\s+(?:straight\s+)?(?:to|into|in|on)\s+'
                   r'(?:my\s+)?(?:the\s+)?(?:aftermath\s+)?(?:perps?|margin|aftermath|collateral)\b', m0, re.I)
@@ -577,32 +816,38 @@ def read_guard(msg, address):
         sized = re.search(r'\$\s*\d|\d+(?:\.\d+)?\s*(?:usd|usdc|dollars?)\b|\d+(?:\.\d+)?\s+[A-Za-z]{2,}', m0, re.I)
         opn = re.match(r'^\s*(?:go\s+|open\s+(?:a\s+)?)?(?:long|short)\b', m0, re.I)
         if opn and sized:
-            ex = re.search(r'\s*(?:,|\band\b|\bwith\b|\bthen\b|\+|;)*\s*(?:a\s+|an\s+)?(?:(?:stop[\s-]*loss|take[\s-]*profit|\bsl\b|\btp\b|stop\b|trailing\s+stop)\b.*|close\b.*)$', m0, re.I)
-            if ex:
+            ex = re.search(r'\s*(?:,|\band\b|\bwith\b|\bthen\b|\+|;)*\s*(?:a\s+|an\s+)?(?:(?:stop[\s-]*loss|take[\s-]*profit|\bsl\b|\btp\b|stop\b|trailing\s+stop)\b.*|close\b(?!\s+(?:enough|call|to|by)\b).*)$', m0, re.I)   # never "close enough"
+            if ex and not ((PERPWORDS.step_after(ex.group(0)) or ORDERSTEPS.job_at(ex.group(0))) and ORDERSTEPS.takes(m0)):   # "…, stop loss at 0.8 and
+                # send 5 usdc to bob.sui", "… and close my btc long then send …", "…, send 5 usdc to bob.sui and close my sui long": every part kept
+                # by kivy/ordersteps.py — only when it takes the message (review 2026-11-28)
                 first = m0[:ex.start()].strip(' ,')
                 what = 'closing it' if re.search(r'\bclose\b', ex.group(0), re.I) else 'a stop-loss / take-profit'
                 esym = next((chart_symbol(x) for x in re.findall(r'[A-Za-z][A-Za-z0-9&]{1,11}', first)
                              if x.lower() not in ('long', 'short', 'go', 'open', 'usd', 'usdc', 'dollars', 'margin', 'with') and chart_symbol(x)), None)
                 eg = 'stop loss at <price> on my %s %s' % (esym or '<market>', 'short' if re.search(r'\bshort\b', first, re.I) else 'long')
                 return {'text': ('Trailing stops aren\'t offered. ' if re.search(r'\btrailing\b', ex.group(0), re.I) else '')
-                                + 'I\'ll open the order on its own; %s is a separate step on the open position (e.g. "%s").' % (what, eg),
+                                + 'I\'ll open the order on its own; %s is a separate step on the open position (e.g. "%s").' % (what, eg)
+                                + ORDERSTEPS.named_after(ex.group(0)),   # "… and close it then send 5 usdc to bob.sui": the send named (review 2026-11-28)
                         'widget': {'type': 'choose', 'options': [{'label': 'Open: %s' % first, 'ask': first}]}}
-        if len(sides) >= 2 and opn:
+        if len(sides) >= 2 and opn and not ORDERSTEPS.takes(m0):   # with a money step too: kivy/ordersteps.py keeps it on each choice
             parts = [x.strip(' ,') for x in re.split(r'\s*(?:,|;|\band\b|\bthen\b)\s*(?=(?:go\s+|open\s+(?:a\s+)?)?(?:long|short)\b)', m0, flags=re.I) if x.strip(' ,')]
             return {'text': 'One order at a time — which first?', 'widget': {'type': 'choose', 'options': [{'label': x, 'ask': x} for x in parts[:4]]}}
         two = re.match(r'^\s*(?:go\s+)?(long|short)\s+([A-Za-z0-9&]{2,12})\s+(?:and|&|,)\s+([A-Za-z0-9&]{2,12})\b(.*)$', m0, re.I)
         if two and chart_symbol(two.group(2)) and chart_symbol(two.group(3)):
             return {'text': 'One order at a time — which first?', 'widget': {'type': 'choose', 'options': [
                 {'label': '%s %s%s' % (two.group(1).title(), chart_symbol(x), two.group(4)), 'ask': '%s %s%s' % (two.group(1), chart_symbol(x), two.group(4))} for x in (two.group(2), two.group(3))]}}
-        wu = re.search(r'\b(?:with|using)\s+\$?\s*(\d+(?:\.\d+)?)\s*(?:usdc|usd|dollars?)\b(?!\s*(?:of\s+)?(?:margin|collateral))', m0, re.I)
-        if opn and wu and not re.search(r'\d\s*x\b|\bmargin\b|\bcollateral\b', m0, re.I):
+        own = ORDERSTEPS.order_clause(m0) if opn else m0   # the order's own words: a later step's "buy wal with 3 usdc" is no order size (review 2026-11-28)
+        wu = re.search(r'\b(?:with|using)\s+\$?\s*(\d+(?:\.\d+)?)\s*(?:usdc|usd|dollars?)\b(?!\s*(?:of\s+)?(?:margin|collateral))', own, re.I)
+        if opn and wu and not re.search(r'\d\s*x\b|\bmargin\b|\bcollateral\b', own, re.I):
             om2 = re.match(r'^\s*(?:go\s+|open\s+(?:a\s+)?)?(long|short)\s+([A-Za-z0-9&]{2,12})\b', m0, re.I)
             sym = chart_symbol(om2.group(2)) if om2 else None
             if sym:
                 n, sd = wu.group(1), om2.group(1).lower()
-                return {'text': 'Is %s the order size, or the USDC margin you put in?' % n, 'widget': {'type': 'choose', 'options': [
-                    {'label': '$%s order' % n, 'sub': '%s %s, size $%s' % (sd, sym, n), 'ask': '%s %s $%s' % (sd, sym, n)},
-                    {'label': '%s USDC margin' % n, 'sub': 'the money you put in', 'ask': '%s %s with %s usdc margin' % (sd, sym, n)}]}}
+                tail = re.sub(r'(?i)^[\s,;.&+-]*(?:(?:and\s+)?then|and|plus|also)?\s*', '', m0[len(own):]) if own != m0 and m0.startswith(own) else ''
+                tail = (' then ' + tail.strip(' ,;.')) if tail.strip(' ,;.') else ''   # the steps after it,
+                return {'text': 'Is %s the order size, or the USDC margin you put in?' % n, 'widget': {'type': 'choose', 'options': [   # on each choice
+                    {'label': '$%s order' % n, 'sub': '%s %s, size $%s' % (sd, sym, n), 'ask': '%s %s $%s%s' % (sd, sym, n, tail)},
+                    {'label': '%s USDC margin' % n, 'sub': 'the money you put in', 'ask': '%s %s with %s usdc margin%s' % (sd, sym, n, tail)}]}}
     # 15. "sell my sui" / "buy sui with usdc" / bare "sell sui": the spot picker the right way round (P-10)
     sm2 = re.match(r'^\s*sell\s+(all\s+(?:of\s+)?my\s+|my\s+|some\s+(?:of\s+)?my\s+)([A-Za-z][A-Za-z0-9]{1,9})\s*[.!]*$', m0, re.I)
     if sm2 and _gcoin(sm2.group(2)):
@@ -700,7 +945,7 @@ def guarded(fn, msg, address, *rest):
 
 def guard_info(fn, msg, address, *rest):
     """For a question / "don't" sentence (GUARD_AI): the reader's answer only if it is text or an info card — never a card to sign."""
-    if STORY_RE.search(str(msg or '')) or ai_only(msg):   # a story or a report quoting an order, or a question after an order: the AI talks about it
+    if STORY_RE.search(str(msg or '')) or ai_only(msg, status=False):   # a story or a report quoting an order, or a question after an order: the AI talks about it
         return None
     d0, XW.guard_depth = getattr(XW, 'guard_depth', 0), 3
     try:
@@ -710,6 +955,8 @@ def guard_info(fn, msg, address, *rest):
     finally:
         XW.guard_depth = d0
     w = (t or {}).get('widget') or {}
+    if w and status_report(str(msg or '')):         # a move's status or failure: the answer in words (the activity list), never a choice
+        return None                                   # ("how come the withdraw … failed": "which one did you mean?")
     return t if t and not t.get('plan') and (not w or w.get('type') in G_INFO_CARDS) else None
 
 
@@ -723,3 +970,4 @@ from .lending import (  # noqa: E402
     PROTOS, coin_px, lend_positions, lend_positions_rows, lend_token, lent_hint, other_lent, spendable)
 from .chains import chain_parse  # noqa: E402
 from .sends import SEND_VERB_RE, XW  # noqa: E402
+from . import marketslot as MKTSLOT, ordersteps as ORDERSTEPS  # noqa: E402

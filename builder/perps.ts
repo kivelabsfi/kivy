@@ -166,10 +166,33 @@ function decide(list: any[], pick: string, moneyIn: boolean) {
 }
 const pub = (a: any) => ({ id: a.id, margin: a.margin, positions: a.positions, orders: a.orders, tickets: a.tickets, blocked: !!a.blocked,
                            others: a.blocked ? a.others : [], checked: a.checked });
+// One perps account lookup per wallet at a time for DISPLAY reads (load easing item 8b, 2026-11-27): a wallet panel load asked
+// for it twice at once (/perp-account for /api/lend, /perp-positions for the perps rows), the same Aftermath + chain reads each
+// time. A display read (the panel's account read, positions, history, the stop / TWAP list) joins a lookup still running for
+// that wallet, or reuses a complete one finished under SHARE_MS ago. Every other read looks up on its own: a running lookup may
+// have started before a deposit landed, so a card or a preview that asks for fresh numbers never joins one (review 2026-11-27).
+// Its lookup is still kept for display reads to join. Builds (strict) read everything again and are never kept. Kept for reuse:
+// only lookups where the chain checked every account and Aftermath gave the orders.
+const SHARE_MS = 3_000;
+const _lookups = new Map<string, { p: Promise<any[]>; done: number }>();   // done: when it finished complete (0: still running)
+function sharedAccounts(addr: string, display: boolean): Promise<any[]> {
+  const k = normalizeSuiAddress(addr), hit = _lookups.get(k);
+  const copy = (v: any[]) => structuredClone(v);                // each caller its own answer
+  if (display && hit && (!hit.done || Date.now() - hit.done < SHARE_MS)) return hit.p.then(copy);
+  const e = { p: null as any, done: 0 };
+  const gone = () => { if (_lookups.get(k) === e) _lookups.delete(k); };
+  e.p = perpAccounts(addr, false).then((v) => { if (v.every((a) => a.checked && a.orders !== null)) e.done = Date.now(); else gone(); return v; },
+                                         (err) => { gone(); throw err; });
+  _lookups.set(k, e);
+  if (_lookups.size > 2000) for (const [x, y] of _lookups) if (y.done && Date.now() - y.done >= SHARE_MS) _lookups.delete(x);
+  return e.p.then(copy);
+}
 // GET /perp-account — which perps account this request uses: id, cap, free collateral, plus every account found and whether the
 // user must pick one (`choose`). Caller: server.py perp_account() (the chat, before a deposit or an order: the deposit rule).
-export async function perpAccount(addr: string, moneyIn = true, strict = false) {
-  const list = await perpAccounts(addr, strict);
+// display: the caller only shows the answer (the panel's account read, positions, history, the stop / TWAP list), so a lookup
+// still running or under SHARE_MS old will do; every other caller gets a lookup of its own.
+export async function perpAccount(addr: string, moneyIn = true, strict = false, display = false) {
+  const list = strict ? await perpAccounts(addr, true) : await sharedAccounts(addr, display);
   const pick = acctPick.getStore()?.id ?? '';
   const d: any = decide(list, pick, moneyIn);
   const all = list.map(pub), blocked = all.filter((a) => a.blocked).length;
@@ -428,15 +451,16 @@ function baseSize(m: any, base: number) {
   return BigInt(raw);
 }
 // GET /perp-preview — size, price, margin, fees and liquidation price of a market order, from Aftermath's preview API.
-// Callers: server.py /api/perp/preview, perp_confirm(); also buildOrder().
-export async function preview(addr: string, sym: string, side: number, usd: number, lev: number) {
+// Callers: server.py /api/perp/preview, perp_confirm(); also buildOrder(), which passes the account it just read strictly (acctIn).
+export async function preview(addr: string, sym: string, side: number, usd: number, lev: number, acctIn?: any) {
   const m = await perpMarket(sym);
   const px: any = await markPrices(m);
   const mark = Number(px.marketsPrices?.[0]?.markPrice ?? 0);
   if (!(mark > 0)) throw new Error('No price for ' + sym);
   const size = baseSize(m, usd / mark);
   if (size <= 0n) throw new Error('Order too small');
-  const acct: any = addr ? await perpAccount(addr, false) : { has: false };   // an order moves no wallet money in: the read rule
+  // an order moves no wallet money in: the read rule. Its own lookup, never a display read's: the free collateral sizes the deposit needed
+  const acct: any = acctIn ?? (addr ? await perpAccount(addr, false) : { has: false });
   let pv: any = null;
   if (acct.has) {
     try { pv = await af('account/previews/place-market-order', { accountId: acct.accountId, accountCapId: acct.capId, marketId: m.objectId, side, size: size.toString() + 'n', reduceOnly: false, leverage: lev }); }
@@ -461,8 +485,9 @@ export async function preview(addr: string, sym: string, side: number, usd: numb
 // GET /perp-order — market order (+ optional stop-loss / take-profit) as one transaction. Caller: server.py /api/tx/perp
 export async function buildOrder(addr: string, sym: string, side: number, usd: number, lev: number, slip: number, sl?: number, tp?: number) {
   const acct: any = await needAccount(addr);
-  const p: any = await preview(addr, sym, side, usd, lev);
-  if (p.account !== acct.id) throw new Error('Your perps account changed while the order was prepared — nothing was prepared. Try again.');
+  // the preview works from this same strict read (review 2026-11-27): no second lookup that could see older collateral, and the
+  // order and its numbers can never name two accounts (the old "account changed while the order was prepared" check is moot)
+  const p: any = await preview(addr, sym, side, usd, lev, acct);
   if (p.order_value < p.min_usd) throw new Error(`Minimum order is $${p.min_usd}`);
   // Aftermath's builders ignore an incoming txKind, so each part is built alone and Kivy joins them:
   // [top-up deposit] + market order + [stop-loss / take-profit], one transaction, one signature.
@@ -752,7 +777,7 @@ export async function buildTpSlMulti(addr: string, sym: string, sl: number, tps:
 // fixed message "Aftermath Terms and Conditions" (a free personal-message signature, not a transaction).
 // POST /perp-pro-orders — caller: server.py /api/perp/pro-orders (body: address, bytes, signature)
 export async function perpProOrders(addr: string, bytes: string, signature: string) {
-  const acct: any = await perpAccount(addr, false);
+  const acct: any = await perpAccount(addr, false, false, true);   // a display read: a lookup under 3 s old will do (item 8b)
   if (!acct.has) return { ok: true, stops: [], twaps: [], errors: [], ...acctNote(acct) };
   if (!_pmk) await perpMarket('BTC').catch(() => null);
   const name = (id: string) => Object.entries(_pmk?.v ?? {}).find(([, m]: any) => m.objectId === id)?.[0] ?? String(id).slice(0, 8);
@@ -779,7 +804,7 @@ function idPrice(id: any, side: number) {
 // GET /perp-positions — open positions, their orders and funding since opening. Callers: server.py /api/perp/positions
 // and the wallet / chat readers (wallet_snapshot, perp_manage, perp_widget, market_overview…); server.py caches it 15 s.
 export async function perpPositions(addr: string) {
-  const acct: any = await perpAccount(addr, false);
+  const acct: any = await perpAccount(addr, false, false, true);   // a display read: a lookup under 3 s old will do (item 8b)
   if (!acct.has) return { has: false, positions: [], ...acctNote(acct) };
   // positions + the trades and collateral history, together: funding paid since each position opened (2026-10-21)
   const [r, th, ch]: any = await Promise.all([af('accounts/positions', { accountIds: [acct.accountId] }),
@@ -836,7 +861,7 @@ export async function buildMargin(addr: string, sym: string, amount: number) {
 // filled trades + deposits / withdrawals, newest first (public, by account id)
 // GET /perp-history — caller: server.py /api/perp/history
 export async function perpHistory(addr: string) {
-  const acct: any = await perpAccount(addr, false);
+  const acct: any = await perpAccount(addr, false, false, true);   // a display read: a lookup under 3 s old will do (item 8b)
   if (!acct.has) return { has: false, trades: [], transfers: [], ...acctNote(acct) };
   if (!_pmk) await perpMarket('BTC').catch(() => null);
   const name = (id: string) => Object.entries(_pmk?.v ?? {}).find(([, m]: any) => m.objectId === id)?.[0] ?? (id ? id.slice(0, 8) : '');

@@ -5,19 +5,19 @@
  * A NAVI SDK upgrade (@naviprotocol/lending, @naviprotocol/vault) should touch this file only.
  * Called by: lending.ts, builder.ts (clears a wallet's cached positions, keeps the vault list warm, restarts when NAVI's own
  * stores are full). Imports: core.ts, warm.ts.
- * State: the 60 s vault list (_vaults, reloaded ahead of expiry — warm.ts), NAVI's config (60 s, _cfg — warm.ts), the 15 s
+ * State: the 60 s vault list (_vaults, reloaded ahead of expiry — warm.ts), NAVI's config (60 s, _cfg — warm.ts), NAVI's pause switches (PZ), the 15 s
  * per-wallet position caches (_naviPos, _vaultPos; at most 5,000 wallets each, expired entries dropped), and the count of wallets
  * handed to NAVI's libraries (libWallets).
  * A NAVI withdrawal's price refresh is built here (naviRefresh, fix package 6, 2026-11-17), never with Pyth's own update step:
  * Pyth and Wormhole stay off Kivy's allowlist (the owner's D1); a coin NAVI's oracle then can't price is named and the build refused.
  */
 import { Transaction, coinWithBalance } from '@mysten/sui/transactions';
-import { normalizeSuiAddress } from '@mysten/sui/utils';
+import { deriveDynamicFieldID, normalizeSuiAddress } from '@mysten/sui/utils';
 import * as navi from '@naviprotocol/lending';
 import * as vault from '@naviprotocol/vault';
 import { grpc } from './chain.ts';
 import { normType } from './txfacts.ts';
-import { allowedPkgs, type Coin, coinMeta, KIVY_COINS, lendFee, type LendStep, type Market, type Reward, settle, SUI_T, SUI_VAULT_MARKETS, takeLendFee, USDC, VARIANT_OF, webIcon } from './core.ts';
+import { allowedPkgs, byKey, type Coin, coinMeta, HALT, KIVY_COINS, lendFee, type LendStep, type Market, MARKETS, type Reward, settle, SUI_T, SUI_VAULT_MARKETS, takeLendFee, USDC, VARIANT_OF, webIcon } from './core.ts';
 import { type Warm, WARM, warmAhead, warmGet } from './warm.ts';
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════════════════
@@ -27,7 +27,7 @@ import { type Warm, WARM, warmAhead, warmGet } from './warm.ts';
 // ── NAVI vaults ──
 // disableCache: the library keeps its own 60 s copy, which made a reload hand back the old list (one fixed key: no growth)
 const _vaults = new Map<string, Warm<any[]>>();
-const loadVaults = () => vault.getVaults({ disableCache: true } as any) as Promise<any[]>;
+const loadVaults = () => within(vault.getVaults({ disableCache: true } as any) as Promise<any[]>, "NAVI's vault list");   // a stuck call ends (15 s)
 export function vaults() { return warmGet(_vaults, 'all', loadVaults); }
 // the keep-warm tick (builder.ts): reload the list in the background shortly before it expires
 export function vaultsAhead() { warmAhead(_vaults, 'all', loadVaults); }
@@ -153,6 +153,202 @@ const _cfg = new Map<string, Warm<any>>();
 const loadConfig = () => within((navi as any).getConfig({ cacheTime: WARM.ttl }) as Promise<any>, "NAVI's config");
 export const naviConfig = () => warmGet(_cfg, 'main', loadConfig);
 
+// ── NAVI's own pause switches (2026-11-25; one operation at a time since NAVI v27, 2026-11-26) ──
+// On 2026-11-24 NAVI paused one of the five markets inside NAVI Prime: the vault's contract syncs EVERY market before a deposit or a
+// withdrawal, so all of it stopped, while NAVI's list still says "open" with its rate. Read from the chain: market key -> the operations
+// NAVI paused there. NAVI's main market by its own Storage; a vault by itself or by any market it holds. A market that can't be read
+// keeps a pause an earlier reading found there (fold below); never read = unknown, never "paused": the build's own test run decides.
+// GET /paused — callers: server.py (kivy/paused.py), tools/watchdog.py.
+// Since v27 (2026-11-26) NAVI can also pause deposits, withdrawals or reward claims one at a time: a u64 of flags in a dynamic field
+// on each Storage (storage::pause_flags; bit 1 supply, 2 withdraw, 7 claim_reward — constants.move), checked by
+// storage::when_operation_not_paused (abort 1500) besides the old all-or-nothing Storage.paused. No field = nothing paused that way.
+// The field's key type was first defined in v27, so its type name carries v27's id for good (type origin, read on chain 2026-11-26).
+export type Op = 'deposit' | 'withdraw' | 'claim';
+export const OPS: Op[] = ['deposit', 'withdraw', 'claim'];
+const FLAG_BIT: Record<Op, bigint> = { deposit: 1n, withdraw: 2n, claim: 7n };
+const FLAGS_KEY = '0xb3e30ea20b048e468ec403bce5ae63769d7b3b3ff81dbed8e4a813167bbc0089::storage::PAUSE_FLAGS_KEY';
+export const flagsId = (storage: string) => deriveDynamicFieldID(storage, FLAGS_KEY, new Uint8Array([0]));   // PAUSE_FLAGS_KEY { dummy_field: false }
+// The objects behind NAVI's main market and the four vaults Kivy uses: permanent ids (read on chain 2026-11-26, the same as
+// tests/paused_truth.py's), used only when NAVI's config or vault list can't be read, so an API hiccup never leaves a market unread.
+// NAVI's own answer wins whenever it comes (review 2026-11-26).
+export const NAVI_STORAGE = '0xbb4e2f4b6205c2e2a2db47aeb4f830796ec7c005f88537ee775986639bc442fe';
+export const VAULT_IDS: Record<string, string> = {
+  'navi-prime': '0x908c978d1a007aec4bcdc8233a0273de27ab059b9e6611bdad083457abb7f062', 'navi-highyield': '0x54359eb5d0e4364bd26989899fdb472f5594d1885e1f0d816ef4a066cab2ae4c',
+  'navi-sui-prime': '0x01236ff6c66c0c668950f9702629b42f372bf478793d055d2a7eca15e0b0d1e7', 'navi-sui-yield': '0x864527a8ed2435aed828b46c6d9d0244506b418761cca25b7dd47a83c7797a29' };
+// the flags field's u64 (JSON gives it as text), or null when it is not a number
+const flagBits = (f: any): bigint | null => { const v = f?.value; return typeof v === 'number' || (typeof v === 'string' && /^\d{1,20}$/.test(v)) ? BigInt(v) : null; };
+// id -> the object's JSON; null = not on chain (a flags field NAVI never set); UNREAD = the provider answered with another error for
+// it; an id left out was not in the answer
+export const UNREAD = Symbol('unread');
+async function jsonOf(ids: string[]): Promise<Map<string, any>> {
+  const out = new Map<string, any>();
+  for (let i = 0; i < ids.length; i += 40) {
+    const part = ids.slice(i, i + 40);
+    const r: any = await (grpc as any).core.getObjects({ objectIds: part, include: { json: true } });
+    (r.objects ?? []).forEach((o: any, j: number) => {
+      if (o instanceof Error) out.set(normalizeSuiAddress((o as any).objectId ?? part[j]), ['notFound', 'deleted'].includes((o as any).reason) ? null : UNREAD);
+      else if (o?.objectId && o.json) out.set(normalizeSuiAddress(o.objectId), o.json);
+    });
+  }
+  return out;
+}
+// A flags field the provider answered with an error other than "not found": its Storage's own field list decides (a provider may word
+// a missing object its own way, and only Mysten's public node was tried — review 2026-11-26). The flags; 0n = not listed (NAVI never
+// set them); null = the list can't be read, or is too long to be sure. (a test hands in its own lister)
+export async function listedFlags(storage: string, list = (o: any) => (grpc as any).listDynamicFields(o)): Promise<bigint | null> {
+  let cursor: string | null = null;
+  for (let page = 0; page < 10; page++) {
+    const r: any = await list({ parentId: storage, cursor, limit: 50, include: { value: true } });
+    const f = (r?.dynamicFields ?? []).find((x: any) => normType(String(x?.name?.type ?? '')) === normType(FLAGS_KEY));
+    if (f) { const b = f.value?.bcs; return b instanceof Uint8Array && b.length === 8 ? new DataView(b.buffer, b.byteOffset, 8).getBigUint64(0, true) : null; }
+    if (!r?.hasNextPage || !r.cursor) return 0n;
+    cursor = r.cursor;
+  }
+  return null;
+}
+// market key -> the operations paused there, in OPS order ([] = every switch was read and is off). A vault's own switch stops all three;
+// a held market's whole-market switch stops its deposits and withdrawals (the vault syncs every market it holds; its reward claims
+// touch none of them — navi_vault::claim_reward reads only the vault's own switch); a held market's one-operation flags stop the
+// vault's deposits or withdrawals too (Kivy can't tell which held market a vault deposit goes to: refusals only).
+// (a test hands in its own readers)
+export async function loadPaused(readVaults: () => Promise<any[]> = vaults, readConfig: () => Promise<any> = naviConfig, read = jsonOf, lister = listedFlags): Promise<Record<string, Op[]>> {
+  const all = [...MARKETS, ...SUI_VAULT_MARKETS].filter((m) => m.protocol === 'navi');
+  const [vs, cfg] = await Promise.all([readVaults().catch(() => [] as any[]), readConfig().catch(() => null)]);
+  const vaultId = new Map<string, string>(), stores = new Map<string, string[]>();
+  for (const m of all) if (m.kind === 'vault') { const id = vs.find((x: any) => x.name === m.vaultName)?.id ?? VAULT_IDS[m.key]; if (id) vaultId.set(m.key, normalizeSuiAddress(id)); }
+  const vo = vaultId.size ? await read([...vaultId.values()]) : new Map<string, any>();
+  stores.set('navi', [normalizeSuiAddress(cfg?.storage || NAVI_STORAGE)]);
+  for (const [k, id] of vaultId) {
+    const list = vo.get(id)?.markets?.contents;
+    if (Array.isArray(list)) stores.set(k, list.map((x: any) => String(x?.value?.storage_address ?? '')).filter(Boolean).map((x: string) => normalizeSuiAddress(x)));
+  }
+  const ids = [...new Set([...stores.values()].flat())];
+  const so = ids.length ? await read([...ids, ...ids.map(flagsId)]) : new Map<string, any>();   // each market and its flags: one read
+  const odd = new Map(await Promise.all(ids.filter((s) => so.get(flagsId(s)) === UNREAD).map(async (s) => [s, await lister(s).catch(() => null)] as const)));
+  const out: Record<string, Op[]> = {};
+  for (const [k, list] of stores) {
+    const vault = vaultId.has(k), ops = new Set<Op>();
+    const own = vault ? vo.get(vaultId.get(k)!)?.paused : false;
+    let known = list.length > 0 && own === false;
+    if (own === true) OPS.forEach((o) => ops.add(o));
+    for (const s of list) {
+      const whole = so.get(s)?.paused;
+      if (whole === true) OPS.forEach((o) => { if (!vault || o !== 'claim') ops.add(o); });
+      else if (whole !== false) known = false;
+      const f = so.has(flagsId(s)) ? so.get(flagsId(s)) : undefined;
+      const bits = f === UNREAD ? odd.get(s) ?? null : f === null ? 0n : f === undefined ? null : flagBits(f);
+      if (bits == null) { known = false; continue; }
+      for (const o of OPS) if ((bits >> FLAG_BIT[o]) & 1n && (!vault || o !== 'claim')) ops.add(o);
+    }
+    if (ops.size) out[k] = OPS.filter((o) => ops.has(o));
+    else if (known) out[k] = [];                                                       // every switch was read and is off
+  }
+  return out;
+}
+// The last reading: used at once by builds and renewed in the background once over 60 s old (keep-warm tick while Kivy is in use). One
+// load at a time, 5 s at most; with no reading under 90 s old a build waits 1 s once, then 30 s of builds go on without a new one — a
+// stuck NAVI list must never add a wait to every build (review 2026-11-25). seen: market -> when the load that last read it began;
+// kept: the markets whose pause comes from an earlier load (the last one could not read them); met: pauses a build's test run met
+// that no load begun since has read (pausedMet).
+export const PZ = { at: 0, tried: 0, v: {} as Record<string, Op[]>, seen: {} as Record<string, number>, kept: [] as string[],
+  met: {} as Record<string, { ops: Op[]; at: number }>, busy: null as Promise<void> | null,
+  fresh: 60_000, use: 90_000, wait: 1_000, retry: 30_000, load: () => loadPaused() };
+// A load's answer folded into the reading: a market it read takes the new value; one it could not read keeps a pause an earlier load
+// found there — a failed read is not a reopening (review 2026-11-26: one failed read of NAVI's config or vault list let a deposit into
+// a market whose withdrawals were paused go through, and the chain's own test run does not refuse that deposit). A load begun after
+// a test run met a pause there decides that market (met dropped); one begun before it never does.
+function fold(v: Record<string, Op[]>, t: number) {
+  const out: Record<string, Op[]> = {};
+  for (const [k, o] of Object.entries(PZ.v)) if (!(k in v) && Array.isArray(o) && o.length) out[k] = o;
+  PZ.kept = Object.keys(out);
+  for (const [k, o] of Object.entries(v)) { out[k] = o; PZ.seen[k] = t; if ((PZ.met[k]?.at ?? Infinity) <= t) delete PZ.met[k]; }
+  PZ.v = out;
+}
+// a market's paused operations as the builder knows them: its reading, and what a build's test run met there since (in OPS order)
+const known = (k: string): Op[] => { const o = new Set<Op>([...(Array.isArray(PZ.v[k]) ? PZ.v[k] : []), ...(PZ.met[k]?.ops ?? [])]); return OPS.filter((x) => o.has(x)); };
+// A pause a build's own test run met that the reading did not show (core.ts halted, HALT.met; at = when the abort was met): it counts
+// as read for those operations until a load begun after it reads that market. A withdrawal refused this way stops deposits there at
+// once — no new money where it can't come out, as the refusal says — even while NAVI's switches can't be read (review 2026-11-26).
+export function pausedMet(key: string, ops: string[], at: number) {
+  const had = known(key), add = OPS.filter((o) => ops.includes(o) && !had.includes(o));
+  if (!add.length) return;
+  const o = new Set<Op>([...(PZ.met[key]?.ops ?? []), ...add]);
+  PZ.met[key] = { ops: OPS.filter((x) => o.has(x)), at: Math.max(at, PZ.met[key]?.at ?? 0) };
+}
+function pausedLoad(): Promise<void> {
+  if (!PZ.busy) {
+    const t = PZ.tried = Date.now();
+    PZ.busy = within(PZ.load(), "NAVI's pause switches", 5_000).then((v) => { fold(v, t); PZ.at = Date.now(); }).finally(() => { PZ.busy = null; });
+    PZ.busy.catch(() => {});
+  }
+  return PZ.busy;
+}
+export async function pausedNow(): Promise<Record<string, Op[]>> { if (Date.now() - PZ.at > PZ.fresh) await pausedLoad(); return PZ.v; }
+// GET /paused: { paused: {key: true = NAVI paused at least one operation there, false = nothing}, ops: {key: [the operations]}, kept:
+// [keys whose pause an earlier reading found, or a test run met: not readable just now] } — the old 'paused' map kept as it was, so a
+// reader from before 2026-11-26 (a rollback) still sees every pause; the watchdog counts a kept market as not read
+export async function pausedReply() {
+  const v = await pausedNow(), keys = [...new Set([...Object.keys(v), ...Object.keys(PZ.met)])], all = Object.fromEntries(keys.map((k) => [k, known(k)]));
+  return { paused: Object.fromEntries(keys.map((k) => [k, all[k].length > 0])), ops: Object.fromEntries(keys.filter((k) => all[k].length).map((k) => [k, all[k]])),
+           kept: [...new Set([...PZ.kept.filter((k) => k in v), ...Object.keys(PZ.met)])] };
+}
+export function pausedAhead() { if (Date.now() - PZ.at > PZ.fresh - 15_000) pausedLoad().catch(() => {}); }
+// NAVI's switches read again at once after a pause abort the last reading did not show (core.ts halted, review 2026-11-26): v27's
+// when_operation_not_paused aborts for the operation's own flag AND for the market's whole switch, and a vault's other held markets
+// may stop more, so the abort alone names one stopped operation. The market's operations from a load begun after the abort, within
+// `ms`; null when there is none (a load already on its way may have read the chain before the abort: it is waited out, not used).
+export async function pausedAgain(key: string, ms = 2_000): Promise<Op[] | null> {
+  const t0 = Date.now(), left = () => Math.max(1, ms - (Date.now() - t0));
+  try {
+    if (PZ.busy) await within(PZ.busy, "NAVI's pause switches", left()).catch(() => {});
+    if ((PZ.seen[key] ?? 0) < t0) await within(pausedLoad(), "NAVI's pause switches", left());
+  } catch { return null; }
+  return (PZ.seen[key] ?? 0) >= t0 && Array.isArray(PZ.v[key]) ? PZ.v[key] : null;
+}
+// What stops one operation: a deposit also stops while withdrawals are paused — Kivy puts no new money where it can't come out
+// (2026-11-26)
+export const BLOCKS: Record<Op, Op[]> = { deposit: ['deposit', 'withdraw'], withdraw: ['withdraw'], claim: ['claim'] };
+// A typed failure (as guard.ts's): the market, every operation NAVI paused there, and the one refused — no sentence: the server
+// writes every paused sentence (kivy/paused.py, words it at its door); this message is only the log line's. builder.ts hands the
+// three fields on in its answer (guard.ts refusal()).
+export const pausedError = (m: Market, ops: Op[], op: Op): Error =>
+  Object.assign(new Error(`${m.key}: ${ops.join(', ')} paused by NAVI (refused: ${op})`), { paused: m.key, ops, op });
+// refuse a build into or out of a paused market (op: what this step does there) with that reason
+export async function notPaused(m: Market, op: Op) {
+  const now = Date.now();
+  if (now - PZ.at > PZ.use && now - PZ.tried > PZ.retry) await within(pausedLoad(), "NAVI's pause switches", PZ.wait).catch(() => {});
+  else if (now - PZ.at > PZ.fresh && now - PZ.tried > PZ.retry) pausedLoad().catch(() => {});
+  // a pause once read counts until a reading reads that market again, however old the reading (a failed read is not a reopening —
+  // review 2026-11-26), and so does one a test run met (pausedMet); an old "open" counts as unknown, as before: the test run decides
+  const ops = known(m.key);
+  if (BLOCKS[op].some((o) => ops.includes(o))) throw pausedError(m, ops, op);
+}
+
+// The NAVI market a failed step acts on, and what it does there: a pause abort's typed failure (core.ts HALT, 2026-11-26). The step's
+// own call says it — a vault call names its vault object (its deposit, withdrawal, claim, or the market sync before them); any other
+// NAVI call works on NAVI's main market, the only NAVI lending market Kivy uses. null when the step names neither.
+const objId = (inp: any): string | null => {
+  const o = inp?.Object ?? inp, id = o?.SharedObject?.objectId ?? o?.ImmOrOwnedObject?.objectId ?? inp?.UnresolvedObject?.objectId;
+  try { return id ? normalizeSuiAddress(id) : null; } catch { return null; }
+};
+// (a test hands in its own readers)
+export async function naviMarketOf(tx: Transaction, i: number, readVaults: () => Promise<any[]> = vaults, readConfig: () => Promise<any> = naviConfig): Promise<{ key: string; op: string | null; vault: boolean } | null> {
+  const d: any = tx.getData(), c = d?.commands?.[i]?.MoveCall;
+  if (!c) return null;
+  const fn = String(c.function ?? ''), op = /deposit/i.test(fn) ? 'deposit' : /withdraw/i.test(fn) ? 'withdraw' : /claim/i.test(fn) ? 'claim' : null;
+  const ids = new Set((c.arguments ?? []).map((a: any) => (a?.Input != null ? objId(d.inputs?.[a.Input]) : null)).filter(Boolean));
+  if (c.module === 'navi_vault') {                    // (NAVI's API down: the permanent ids, as loadPaused)
+    const vs: any[] = await readVaults().catch(() => []);
+    const m = [...MARKETS, ...SUI_VAULT_MARKETS].find((x) => x.kind === 'vault' && ids.has(normalizeSuiAddress(vs.find((v: any) => v.name === x.vaultName)?.id ?? VAULT_IDS[x.key] ?? '0x0')));
+    return m ? { key: m.key, op, vault: true } : null;
+  }
+  const st = (await readConfig().catch(() => null))?.storage || NAVI_STORAGE;
+  return ids.has(normalizeSuiAddress(st)) ? { key: 'navi', op, vault: false } : null;
+}
+HALT.marketOf = (tx, i) => naviMarketOf(tx, i);
+HALT.again = (key) => pausedAgain(key);
+HALT.met = (key, ops, at) => pausedMet(key, ops, at);
+
 // a wallet's positions in one NAVI market, read fresh for a build — the ONE positions read of a withdrawal: its amount and its
 // price refresh both come from it (the library's helper read them a second time, BLD-A5). disableCache: the library keeps a
 // wallet's positions for good otherwise (2026-11-16, abort 1502 after a new deposit). One market: the withdrawal takes from it.
@@ -243,11 +439,13 @@ const vaultBlocked = (sym: string) => `NAVI's price for ${sym} isn't fresh on ch
 
 // put a coin already in the transaction into NAVI lending (base = the amount; none = the whole coin) — depositCoin()
 export async function naviDeposit(tx: Transaction, C: Coin, coin: any, base?: bigint) {
+  await notPaused(byKey('navi'), 'deposit');
   await navi.depositCoinPTB(tx, C.type, coin, base != null ? { amount: Number(base) } : {});   // no amount: the whole coin
 }
 
 // put a coin already in the transaction into a NAVI vault (it must be the vault's coin) — depositCoin() in lending.ts
 export async function vaultDeposit(tx: Transaction, m: Market, C: Coin, coin: any, addr: string) {
+  await notPaused(m, 'deposit');
   const v: any = await vaultOf(m);
   const vt = v.assets?.baseCoin?.coinType;
   if (!vt || normType(vt) !== normType(C.type)) throw new Error(`${m.name} takes ${v.assets?.baseCoin?.symbol ?? 'another coin'}, not ${C.sym}`);
@@ -259,6 +457,7 @@ export async function vaultDeposit(tx: Transaction, m: Market, C: Coin, coin: an
 export async function naviLend(L: LendStep): Promise<number> {
   const { addr, C, tx, tb, give, all, action } = L;
   let amount = L.amount;
+  await notPaused(L.m, action === 'deposit' ? 'deposit' : 'withdraw');
   if (action === 'deposit') {
     const coin = tx.add(coinWithBalance({ type: C.type, balance: tb(amount) }));
     const fee = takeLendFee(tx, coin, tb(amount));
@@ -284,6 +483,7 @@ export async function naviLend(L: LendStep): Promise<number> {
 export async function vaultLend(L: LendStep): Promise<number> {
   const { addr, m, C, tx, tb, all, action, keep } = L;
   let amount = L.amount;
+  await notPaused(m, action === 'deposit' ? 'deposit' : 'withdraw');
   const v: any = await vaultOf(m);
   if (normType(v.assets?.baseCoin?.coinType ?? '') !== normType(C.type)) throw new Error(`${m.name} takes ${v.assets?.baseCoin?.symbol ?? 'another coin'}, not ${C.sym}`);
   if (action === 'deposit' && lendFee()) {
@@ -333,13 +533,16 @@ export async function vaultPositionsAll(m: Market, addr: string, out: any[]) {
   if (p.usdc > 0) out.push({ market: m.key, type: normType(isSui ? SUI_T : USDC), asset: isSui ? 'SUI' : 'USDC', token: isSui ? 'SUI' : 'USDC', amount: p.usdc });
 }
 
-// claim this wallet's listed NAVI lending rewards to the wallet — buildClaim() in lending.ts
+// claim this wallet's listed NAVI lending rewards to the wallet — buildClaim() in lending.ts. Refused while NAVI pauses claims there
+// (v27: incentive_v3 checks the claim flag and the whole-market switch, abort 1500 — the claim used to fail on chain with a raw error)
 export async function naviClaim(tx: Transaction, mine: Reward[], addr: string) {
+  await notPaused(byKey('navi'), 'claim');
   await navi.claimLendingRewardsPTB(tx, mine.map((r) => r.raw), { customCoinReceive: { type: 'transfer', transfer: addr } } as any);
 }
 
-// claim this wallet's listed NAVI vault rewards — buildClaim() in lending.ts
+// claim this wallet's listed NAVI vault rewards (one vault's: buildClaim() in lending.ts) — refused while the vault's own switch is on
 export async function vaultClaim(tx: Transaction, mine: Reward[], addr: string) {
+  if (mine.length) await notPaused(byKey(mine[0].market), 'claim');
   await vault.claimRewardsPTB(tx, mine.map((r) => r.raw), addr, { client: grpc } as any);
 }
 

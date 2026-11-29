@@ -50,6 +50,10 @@ def health():
         out['ai'] = bool(limits.BRAIN and any(limits.BRAIN.keys_found().values()))
     except Exception:
         out['ai'] = False
+    from . import chaindoor                          # the chain gateway's door: on, counts, skipped (tools/release.py's smoke reads it)
+    out['chain_door'] = chaindoor.state()
+    from . import ledger                             # where names are read from, and the last comparisons' counts (2026-11-25)
+    out['ledger'] = ledger.state()
     return out
 
 

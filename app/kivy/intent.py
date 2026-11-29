@@ -14,7 +14,7 @@ from pathlib import Path
 from . import amounts as AM
 from .config import disp
 from .intentwords import AMOUNT_WORD_RE, COIN_NAMES, INTENT_FORMS, INTENT_STOP, QUESTION_RE, VERB_OF
-from .patterns import ADDR_NAME_RE
+from .patterns import ADDR_NAME_RE, in_span, name_spans
 from .upstream import lend_cli
 
 widget_reply = None        # server.py's (Section 7): set by server.py once it is defined (a module never imports server.py)
@@ -69,6 +69,7 @@ def other_unknown(msg):
         bare = ADDR_NAME_RE.sub(' ', msg.lower())
         wallets = ['slush', 'vera', 'nightly', 'phantom', 'suiet', 'surf', 'okx', 'bitget', 'martian', 'ethos', 'backpack', 'wallet']   # wallet names, typos too ("slsuh")
         return [w for w in re.findall(r'[a-z]{3,}', bare) if w not in fixed and w not in ENGLISH and not ckey(w) and not chart_symbol(w)
+                and w not in MARKET_WORDS                # a market's name ("dogecoin", "nikkei"): the one table's words (kivy/marketnames.py, 2026-11-27)
                 and not near_english(w) and w not in {'kivy', 'navi', 'suilend', 'perps', 'ember', 'matrixdock', 'aftermath', 'usdsui', 'pls', 'plz', 'ape', 'apy', 'apr'}
                 and not difflib.get_close_matches(w, wallets, n=1, cutoff=0.6)]
     except Exception:
@@ -92,7 +93,10 @@ except Exception:
     ENGLISH = set()
     ENGLISH_LONG = {}
 FOREIGN_WORDS = {w for w in FOREIGN_WORDS if len(w) >= 4 and w not in ENGLISH} if ENGLISH else set()   # no word list: the short-sentence rule is off
-NEVER_FIX = {'paused', 'pause', 'pauses', 'pausing', 'unlent', 'loose', 'unchanged', 'retrieve', 'chats', 'chat', 'wallets', 'accounts', 'usdt', 'twap', 'tell', 'their', 'year', 'great', 'buggy', 'fetch', 'fetcher', 'headings', 'learns', 'shortcut', 'pepe', 'rebalance', 'rebalancing', 'rebalanced', 'equalize', 'equalise', 'consolidate', 'staked', 'staking', 'unstake', 'tidy', 'leftovers', 'dust', 'safest', 'collateral', 'everywhere', 'gas'}   # + the new-situation words, 2026-10-24 ('rebalance' became 'balance')   # USDT is another coin, TWAP an order type (2026-10-22 scan)
+NEVER_FIX = {'paused', 'pause', 'pauses', 'pausing', 'unlent', 'loose', 'unchanged', 'retrieve', 'chats', 'chat', 'wallets', 'accounts', 'usdt', 'twap', 'tell', 'their', 'year', 'great', 'buggy', 'fetch', 'fetcher', 'headings', 'learns', 'shortcut', 'pepe', 'rebalance', 'rebalancing', 'rebalanced', 'equalize', 'equalise', 'consolidate', 'staked', 'staking', 'unstake', 'tidy', 'leftovers', 'dust', 'safest', 'collateral', 'everywhere', 'gas', 'asap', 'af', 'usde',
+             'withdrew', 'withdrawn', 'sent', 'lent', 'moved', 'deposited', 'swapped', 'transferred', 'redeemed', 'received'}   # asap became 'swap' (2026-11-25)   # + the new-situation words, 2026-10-24 ('rebalance' became 'balance')   # USDT is another coin, TWAP an order type (2026-10-22 scan)   # a past move is never "fixed" into an order: "i just withdrew …" became "i just withdraw …" (review 3)
+# the words before a misspelt "withdrew" that keep it a report ("i witdrew", "i just witdrew", "we've already witdrew"): reviews 2 and 3, 2026-11-28
+PAST_LEAD = r"\b(?:i|we|you|they|i've|we've|have|has|had)(?:\s+(?:just|already|recently|actually|also|then|finally))?\s*$"
 
 
 LEND_MARKET_WORDS = ('navi', 'suilend', 'ember', 'matrixdock')   # lending-market words a typo after on/in/from is read as (review P-25)
@@ -109,14 +113,24 @@ def stem_tool(lw):
     return None
 
 
+def fix_word(text, typed, meant):
+    """The first `typed` of the text as `meant`, never one inside a recipient (2026-11-25)."""
+    who = name_spans(text)
+    m = next((m for m in re.finditer(r'\b%s\b' % re.escape(typed), text) if not in_span(who, m.start())), None)
+    return text[:m.start()] + meant + text[m.end():] if m else text
+
+
 def intent_parse(msg):
     """{'tools', 'coins', 'fixes'} — the jobs and coins a message names, typos corrected (fixes = [(typed, meant)])."""
     tools, coins, fixes = [], [], []
     # a word after on/in/from in a lending sentence is a market first: "lend 5 usdc on nave" is NAVI, not the coin NAVX (review P-25)
     at_mkt = {m.group(1).lower() for m in re.finditer(r'\b(?:on|in|into|at|from)\s+(?:the\s+|my\s+)?([A-Za-z]{4,})\b', msg, re.I)} \
         if re.search(r'\b(?:lend\w*|deposit\w*|supply|withdr[ae]w\w*|redeem|unlend|park|put|move)\b', msg, re.I) else set()
-    for w in re.findall(r'[A-Za-z][A-Za-z0-9.]*', msg):
-        w = w.rstrip('.')                            # "…to vSUI." is not a typo (2026-10-21)
+    who = name_spans(msg)                            # a recipient's words are no job, no coin and no typo ("@navid" was read as @navi, 2026-11-25)
+    for wm in re.finditer(r'[A-Za-z][A-Za-z0-9.]*', msg):
+        if in_span(who, wm.start()):
+            continue
+        w = wm.group(0).rstrip('.')                  # "…to vSUI." is not a typo (2026-10-21)
         lw = w.lower()
         if lw in COIN_NAMES:
             coins.append(COIN_NAMES[lw]); continue
@@ -141,8 +155,9 @@ def intent_parse(msg):
             continue                                 # "unchanged" is not "change", "tenth" is not ETH (2026-10-31), "thirds" is not eTHIRD (2026-11-07)
         if len(lw) >= 4:                             # a typo of a job or a coin?
             v = difflib.get_close_matches(lw, list(VERB_OF), n=1, cutoff=0.74)   # 'swpa' -> swap
-            if v:
-                tools.append(VERB_OF[v[0]]); fixes.append((w, v[0])); continue
+            if v:                                    # ("i witdrew …" keeps its tense: "i withdraw" was a withdrawal again, review 2, 2026-11-28)
+                past = v[0] == 'withdraw' and lw.endswith('ew') and re.search(PAST_LEAD, msg[:wm.start()], re.I)
+                tools.append(VERB_OF[v[0]]); fixes.append((w, 'withdrew' if past else v[0])); continue
             nm = difflib.get_close_matches(lw, list(COIN_NAMES), n=1, cutoff=0.8)       # 'etherium' -> ETH
             if nm:
                 coins.append(COIN_NAMES[nm[0]]); fixes.append((w, COIN_NAMES[nm[0]])); continue
@@ -253,7 +268,21 @@ def intent_ask(msg, address, history=None):
     if p['fixes']:                                    # a typo: show what we think they meant, one tap to run it
         fixed = msg
         for typed, meant in p['fixes']:
-            fixed = re.sub(r'\b%s\b' % re.escape(typed), meant, fixed, count=1)
+            fixed = fix_word(fixed, typed, meant)
+        try:                                          # the fixed words meet the read guard too, as in typo_chain: "i witdrew usdc from aftermath, lend
+            ai = read_guard(fixed, address) is GUARD_AI   # it on navi" is a report, never a card to sign (review 2, 2026-11-28)
+        except Exception:
+            ai = False
+        if ai:
+            return None
+        try:                                         # a money step before or after an order — "swp 5 sui to usdc, deposti to perps and lnog
+            os_ = (deposit_then_trade(fix_chain_typos(fixed), address, history) or ORDERSTEPS.reply(fix_chain_typos(fixed), address, history)) \
+                if not QUESTION_RE.search(msg) else None    # sui 3x" (scan 2026-11-14 C9), "sned 5 usdc to bob.sui then long eth $10": the
+        except Exception:                            # readers wallet_wording runs, in its order, before the send reader takes the whole
+            os_ = None                               # sentence as one send (it offered to send the order's $10; review 2026-11-28)
+        if os_ is not None:
+            os_['text'] = 'I read %s. ' % ', '.join('"%s" as "%s"' % f for f in p['fixes']) + (os_.get('text') or '')
+            return os_
         try:
             xr = xw_parse(fixed, address, history) if not QUESTION_RE.search(msg) else None
             if xr:
@@ -280,13 +309,6 @@ def intent_ask(msg, address, history=None):
         if ms:                                       # "switch to etherium": just open it (only opens a page, nothing to approve)
             ms['text'] = 'I read %s. ' % ', '.join('"%s" as "%s"' % f for f in p['fixes']) + ms.get('text', '')
             return ms
-        try:                                         # "swp 5 sui to usdc, deposti to perps and lnog sui 3x": the deposit, then the order (scan 2026-11-14 C9)
-            dt = deposit_then_trade(fix_chain_typos(fixed), address, history) if not QUESTION_RE.search(msg) else None
-        except Exception:
-            dt = None
-        if dt is not None:
-            dt['text'] = 'I read %s. ' % ', '.join('"%s" as "%s"' % f for f in p['fixes']) + (dt.get('text') or '')
-            return dt
         try:                                         # a typo inside a multi-step request: read it fixed — the card still asks for approval (2026-10-21)
             ip = inproto(fixed, address) if not QUESTION_RE.search(msg) else None
             ch = ip if isinstance(ip, dict) else chain_parse(ip or fixed, address) if not QUESTION_RE.search(msg) else None
@@ -420,9 +442,6 @@ def last_digest(history):
     return ''
 
 
-AI_FAKE_PLAN = re.compile(r"\b(?:i\s+(?:have|'ve)\s+(?:planned|prepared|set\s+up|created|built)|here'?s\s+(?:the|your)\s+(?:plan|transaction)|(?:confirm|approve|sign)\s+(?:it|this|the\s+\w+)?\s*(?:plan\s+|transaction\s+)?in\s+your\s+wallet|do\s+you\s+approve|please\s+(?:confirm|approve))\b", re.I)
-
-
 def wallet_snapshot(address):
     """A few lines the AI sees with every answer: wallet coins, lent coins, perps — all from Kivy's short caches."""
     out = []
@@ -503,8 +522,9 @@ def plain_command(msg):
 #    that defines it and is held here, in this module's namespace, so the tests' S.name = fake reaches it (kivy.seam). ──
 from .perps import chart_symbol, fmt_px  # noqa: E402
 from .situations import REAL_COINS, STAKED_SUI  # noqa: E402
-from .readguard import guard_info, guarded, read_guard  # noqa: E402
+from .readguard import GUARD_AI, guard_info, guarded, read_guard  # noqa: E402
 from .wordings import deposit_then_trade  # noqa: E402
+from . import ordersteps as ORDERSTEPS  # noqa: E402
 from .chainreads import all_balances, ckey, dec, ecoins, gql, shadow_note  # noqa: E402
 from .fallback import reply  # noqa: E402
 from .lending import (  # noqa: E402
@@ -512,5 +532,5 @@ from .lending import (  # noqa: E402
     wd_preset)
 from .chains import chain_parse, fix_chain_typos, inproto  # noqa: E402
 from .cards import share_said  # noqa: E402
-from .marketnames import market_switch  # noqa: E402
+from .marketnames import MARKET_WORDS, market_switch  # noqa: E402
 from .sends import SEND_VERB_RE, XW, send_reply, xw_parse  # noqa: E402

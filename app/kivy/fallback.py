@@ -9,7 +9,9 @@ and tests that use them through server.py (S.name, kivy.seam) are unchanged."""
 import re
 import time
 from . import amounts as AM
+from . import chaindoor as DOOR
 from .config import K, cap_usd
+from .policy import payee_refusal
 
 
 ORDER_RE = re.compile(r'^\s*(?:please\s+|pls\s+)?(?:swap|convert|trade|buy|sell|send|transfer|pay|lend|deposit|supply|withdraw|redeem)\b')
@@ -160,26 +162,30 @@ _RCP = {}
 def recipient_check(q, sender=''):
     """The Send card's live check of a recipient (2026-10-23): 'ok' (a .sui name that resolves, or an address that has
     been used), 'new' (a valid address with no activity yet — allowed: new wallets are real), 'bad' (unknown name, not an
-    address, the sender itself). Cached one minute."""
+    address, the sender itself, an address no one can own). Cached one minute."""
     q = str(q or '').strip()
     key = (q.lower(), sender.lower())
     hit = _RCP.get(key)
     if hit and time.time() - hit[0] < 60:               # a minute: a name that moves shows its new address fast (audit nv #6)
         return hit[1]
     looks_name = bool(re.search(r'\.sui$|^@', q, re.I))
-    to = resolve_recipient(q)
+    to, sure = resolve_recipient(q), True
     if not to:
+        sure = not looks_name                            # 'no such name' and 'could not ask' look the same
         out = {'state': 'bad', 'why': "No such .sui name" if looks_name else 'Not a valid address or .sui name'}
     elif sender and to == sender.lower():
         out = {'state': 'bad', 'address': to, 'why': 'That is the sending account itself'}
+    elif payee_refusal(to, q):                       # no one can own it (2026-11-26): red, never the green "used" — 0x0 sends every
+        out = {'state': 'bad', 'address': to, 'why': payee_refusal(to, q).rstrip('.')}   # Sui system transaction, so it always "has activity"
     else:
-        kind = None
+        kind, asked = None, True
         try:                                             # a package / object id is not a wallet: coins sent there are lost (review P-33)
             ob = (gql('query($a: SuiAddress!) { object(address: $a) { asMovePackage { address } } }', {'a': to}) or {}).get('object')
             kind = 'package' if ob and ob.get('asMovePackage') else 'object' if ob else 'account'
             shadow_note('kind', {'a': to}, kind)
         except Exception:
-            kind = None
+            kind = DOOR.kind(to) if NET() == 'mainnet' else None   # Sui GraphQL failed: the gateway may still say 'program' or 'object'
+            asked = False
         used = None
         try:
             d = gql('query($a: SuiAddress!) { transactions(first: 1, filter: {affectedAddress: $a}) { nodes { digest } } }', {'a': to})
@@ -187,15 +193,18 @@ def recipient_check(q, sender=''):
             shadow_note('used', {'a': to}, used)
         except Exception:
             pass
-        out = {'state': 'ok' if (used or looks_name or used is None) else 'new', 'address': to, 'name': q if looks_name else None}
+        out = {'state': 'ok' if (used or looks_name) else 'new', 'address': to, 'name': q if looks_name else None}
         if kind in ('package', 'object'):
             out = {'state': 'bad', 'address': to, 'why': ('That is a program (package) on Sui, not a wallet — coins sent there are lost' if kind == 'package'
                                                          else 'That is an on-chain object, not a wallet — coins sent there can be lost')}
-        elif kind is None and out['state'] == 'ok' and not looks_name:
+        elif kind is None:                               # a check that could not run is said, for a .sui name too (2026-11-25; Approve stays open)
             out = dict(out, state='new', why="Couldn't check this address on chain right now — make sure it is a wallet address")
+        elif used is None and not looks_name:
+            out = dict(out, state='new', why="Couldn't check whether this address has been used — make sure it is right")
+        sure = asked and kind is not None and (used is not None or looks_name)
     if len(_RCP) > 2000:
         _RCP.clear()
-    _RCP[key] = (time.time(), out)
+    _RCP[key] = (time.time() - (0 if sure else 40), out)   # an answer we are not sure of is kept 20 s, not a minute
     return out
 
 

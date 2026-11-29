@@ -13,6 +13,7 @@ import unicodedata
 from . import amounts as AM
 from .config import K, disp
 from .intentwords import INTENT_STOP, QUESTION_RE
+from .policy import payee_refusal, payees_refusal, short_system
 
 
 # ── Sending, read without the AI (2026-10-21: "Send all fund to this wallet : 0x…" was read as the coin FUD) ──
@@ -95,8 +96,11 @@ def send_reply(msg, address, history=None):
         return None                                  # "move my usdc to navi": a lending move, not a send
     if SEND_CHAIN_WORDS.search(msg) and len(re.findall(r'\b(?:then|and)\b', low)):
         return None                                  # several steps: the chain reader
-    if SEND_SCHED_RE.search(msg):
-        return {'text': 'Kivy sends once, right when you approve it in your wallet — it can\'t schedule or repeat transfers. Say the send you want now, e.g. "send 5 USDC to alice.sui".'}
+    if SEND_SCHED_RE.search(msg) or LATER_RE.search(msg):   # "send 5 usdc from perps to bob.sui next week" was sent now (review 2026-11-27)
+        now = without_time(msg)                      # a time for later can be cut, a repeat can't: the send now, one tap away
+        later = SEND_VERB_RE.match(now) and not (SEND_SCHED_RE.search(now) or LATER_RE.search(now))
+        return dict({'text': 'Kivy sends once, right when you approve it in your wallet — it can\'t schedule or repeat transfers. Say the send you want now, e.g. "send 5 USDC to alice.sui".'},
+                    **({'widget': now_button(now)} if later else {}))
     if SEND_BRIDGE_RE.search(msg):
         return {'text': 'Kivy only sends on the Sui network — it can\'t bridge to another chain. Send to a Sui address (0x followed by 64 characters) or a name.sui.'}
     fr = re.search(r'\bfrom\s+(0x[0-9a-fA-F]+|[a-z0-9-]+\.sui|@[a-z0-9-]+)', msg, re.I)
@@ -114,6 +118,9 @@ def send_reply(msg, address, history=None):
     to_raw, to = None, None
     names_all = re.findall(r'(?<![\w.])@?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.sui\b|(?<![\w@])@[a-z0-9-]{2,}\b', msg, re.I)
     rcpts = list(dict.fromkeys([h.lower() for h in hexes] + [n.lower() for n in names_all]))
+    why = payees_refusal((x, '') for x in rcpts if len(x) == 66) if len(rcpts) > 1 else ''
+    if why:                                          # several recipients and a full address no one can own: refused before any question or
+        return {'text': why}                         # choice — "which one should get it?" offered 0x0 as a button (review 2026-11-26)
     if len(rcpts) > 1 and not re.search(r'\bor\b', msg, re.I):   # "1 usdc to A and 2 usdc to B" / "1 usdc each to A and B": ONE transaction (2026-10-25)
         multi = send_multi_parse(msg, rcpts, address)
         if multi:
@@ -132,8 +139,8 @@ def send_reply(msg, address, history=None):
         n = len(to_raw) - 2
         if n == 40:
             return {'text': '%s… is an Ethereum-style address (40 characters). Kivy only sends on Sui: a Sui address is 0x followed by 64 characters.' % to_raw[:10]}
-        if n != 64:
-            return {'text': 'That address isn\'t complete: a Sui address is 0x followed by 64 characters, and this one has %d. Copy it again from the wallet that will receive it.' % n}
+        if n != 64:                                  # 0x0-0xd, 0x403, 0xacc, 0xdee9: what it is — asking for 64 characters taught people to pad 0x0 (2026-11-26)
+            return {'text': payee_refusal(to_raw) if short_system(to_raw) else 'That address isn\'t complete: a Sui address is 0x followed by 64 characters, and this one has %d. Copy it again from the wallet that will receive it.' % n}
         to = to_raw.lower()
     elif name:
         to_raw = name.group(0)
@@ -158,6 +165,8 @@ def send_reply(msg, address, history=None):
                 return {'text': 'Which of your accounts should get it?', 'widget': {'type': 'choose', 'options': [
                     {'label': '%s…%s' % (x['a'][:6], x['a'][-4:]) + ((' · ' + x['w']) if x.get('w') else ''), 'ask': (base % x['a']) if '%s' in base else msg + ' to ' + x['a']} for x in others]}}
             to_raw = to = pick[0]['a'].lower()
+    if to and payee_refusal(to, to_raw):             # an address no one can own (2026-11-26): said before any coin or amount is asked
+        return {'text': payee_refusal(to, to_raw)}
     fa = re.search(r'\bfrom\s+(?:my\s+)?(?:acct|account|wallet)\s*(?:no\.?\s*|number\s+|#\s*)?\d{1,2}\b', msg, re.I)
     if fa:                                           # "from acct 2": Kivy can't tell which account that is — never send from this one instead (review P-32)
         return {'text': 'Kivy doesn\'t know which account "%s" is. Switch to that account in your wallet and ask again, or say "from my other account".' % fa.group(0)[5:].strip()}
@@ -496,9 +505,10 @@ def xw_parse(msg, address, history=None):
 #    last: by the time any module reads this one, all of this module's own code is defined. Each name comes from the module
 #    that defines it and is held here, in this module's namespace, so the tests' S.name = fake reaches it (kivy.seam). ──
 from .perps import num_plain  # noqa: E402
-from .situations import amount_words  # noqa: E402
+from .situations import LATER_RE, amount_words  # noqa: E402
 from .chainreads import ADDR_RE, all_balances, ckey, dec, plain_num  # noqa: E402
 from .fallback import resolve_recipient  # noqa: E402
 from .lending import coin_px, lent_hint, spendable  # noqa: E402
 from .chains import CHAIN_SPLIT  # noqa: E402
 from .cards import WORD_AMOUNTS, plan, plan_send_many, send_multi_parse, word_amount  # noqa: E402
+from .readguard import now_button, without_time  # noqa: E402

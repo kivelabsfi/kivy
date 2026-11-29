@@ -148,11 +148,25 @@ def dust_coins(address, to=None):
             continue
         seen.add(norm(t))
         if px and 0 < v * float(px) < DUST_USD:
-            out.append({'sym': c, 'type': t, 'dec': d, 'amount': v, 'usd': v * float(px), 'icon': icon})
+            out.append({'sym': c, 'type': t, 'dec': d, 'amount': v, 'usd': v * float(px), 'icon': icon, 'px': float(px)})
     known = {norm(c['type']) for c in ecoins().values()}
     raw = (_BAL.get(('raw', NET(), address)) or (0, []))[1]
     unknown = sum(1 for t, amt in raw if int(amt or 0) > 0 and norm(t) not in known)
     return sorted(out, key=lambda x: -x['usd']), unknown
+
+
+DUST_CHANGED = 'Your dust changed since the card was made — ask again for a fresh one.'
+
+
+def dust_grew(legs, dust):
+    """True when a coin the builder sweeps holds more than dust: it sells the coin's WHOLE balance as the chain has it, and the list was
+    made from another read — a wrong or old balance there must never sell a real holding (review 2026-11-25; units from the builder)."""
+    row = {type_key(x['type']): x for x in dust}
+    for l in legs:
+        x = row.get(type_key(l.get('type')))
+        if not x or int(l['units']) / 10 ** int(x['dec']) * float(x['px']) >= DUST_USD:
+            return True
+    return False
 
 
 def dust_build(address, to, dust):
@@ -162,8 +176,10 @@ def dust_build(address, to, dust):
     if not out.get('ok') and re.search(r'would fail right now', str(out.get('error') or '')) and 'router' not in str(out.get('error') or ''):
         out = lend_post('/dust', body)                # a pool refused a tiny amount (lend_post already retries router aborts)
     if not out.get('ok'):
-        return {'text': "I couldn't prepare the dust sweep right now (%s). Try again in a minute." % str(out.get('error') or '')[:120]}
+        return {'text': said_failed('the dust sweep', out, 120)}
     legs = out.get('legs') or []
+    if dust_grew(legs, dust):
+        return {'text': DUST_CHANGED}
     why = {}
     for x in out.get('skipped') or []:                # grouped: "sSUI and haSUI stay: their swap route uses…"
         why.setdefault(x['why'], []).append(disp(x['sym']))
@@ -191,6 +207,34 @@ def dust_build(address, to, dust):
                        'fee_sui': fee_sui, 'fee_usd': fee_sui * psui, 'net_usd': net}}
 
 
+def said_failed(what, out, n, empty=''):
+    """A failed build in a chat answer: a typed failure's sentence alone (a pause, a protocol updating its contracts — the door wrote
+    it, kivy/paused.py), the builder's own plain reason in brackets, and never raw builder or SDK text (a Move abort, a step number,
+    a program id cut mid-word — 2026-11-26)."""
+    e = str(out.get('error') or empty)
+    if PAUSED.typed(out):
+        return e
+    if RAW_ERR_RE.search(e):
+        print('kivy error shown plainly: %s %s' % (what, e[:300]), flush=True)
+        return "I couldn't prepare %s right now. Nothing was prepared or sent — try again in a minute." % what
+    return "I couldn't prepare %s right now (%s). Try again in a minute." % (what, e[:n])
+
+
+def claim_rest(address, text):
+    """A claim of every reward refused because NAVI paused claims on one of its markets (one transaction claims all or nothing): the
+    refusal's sentence, and the Suilend rewards offered on their own when there are any (review 2026-11-26: the chat didn't say they
+    could still be claimed). Whether Kivy should claim the rest by itself is the owner's call."""
+    try:
+        r = lend_cli('rewards', address, 'p-suilend') or {}
+    except Exception:
+        r = {}
+    if not r.get('ok') or not r.get('rewards'):
+        return {'text': text}
+    usd = float(r.get('usd') or 0)
+    return {'text': text + ' Your Suilend rewards can still be claimed on their own.',
+            'widget': {'type': 'choose', 'options': [dict({'label': 'Claim Suilend rewards', 'ask': 'claim my suilend rewards'}, **({'sub': usd_small(usd)} if usd > 0 else {}))]}}
+
+
 def usd_small(v):
     """'$0.37', or '<$0.01' for a sum too small to show in cents (2026-10-25: show it, don't hide it)."""
     v = float(v or 0)
@@ -207,7 +251,8 @@ def claim_card(address, only='all'):
     if not r.get('ok'):
         if 'No rewards' in str(r.get('error') or ''):
             return {'text': 'You have no %slending rewards to claim right now.' % ((CLAIM_SCOPES.get(only) + ' ') if CLAIM_SCOPES.get(only) else '')}
-        return {'text': "I couldn't prepare the claim right now (%s). Try again in a minute." % str(r.get('error') or 'builder busy')[:100]}
+        t = said_failed('the claim', r, 100, 'builder busy')
+        return claim_rest(address, t) if r.get('paused') and r.get('op') == 'claim' and only == 'all' else {'text': t}
     items = [{'name': LEND_MKTS.get(x['market'], x['market']), 'market': x['market'], 'symbol': x['symbol'], 'coin_type': x.get('coinType'),
               'icon': coin_icon(x['symbol']), 'amount': x['amount'], 'usd': round(x['usd'], 6)} for x in (r.get('rewards') or [])]
     if not items:
@@ -515,9 +560,14 @@ def situations(msg, address):
                 'widget': {'type': 'choose', 'options': opts}}
 
     # close a position, then lend: the close is its own transaction — say the next step instead of dropping it
-    m = re.search(r'^(?P<close>.*\bclose\b.*?)\s*(?:,|and\s+then|then|and)\s+(?:then\s+)?(?:lend|deposit|put|park)\s+(?:it|the\s+money|the\s+usdc|the\s+margin|that)\s+(?:on|in|into|at)\s+(?P<to>.+?)\s*[.!]*$', msg, re.I)
+    m = re.search(r'^(?P<close>.*\bclose\b.*?)\s*(?:,|and\s+then|then|and)\s+(?:then\s+)?(?P<lend>(?:lend|deposit|put|park)\s+(?:it|the\s+money|the\s+usdc|the\s+margin|that)\s+(?:on|in|into|at)\s+(?P<to>.+?))\s*[.!]*$', msg, re.I)
     if m and _mk_of(m.group('to')) and not re.search(r'\b(?:swap|send|convert)\b|\b(?:withdraw\w*|take|pull|get|cash)\s+(?:out\s+)?(?:\$?\d|half\b|a\s+(?:third|quarter)\b)', m.group('close'), re.I):   # "close X, withdraw HALF the margin
         r = widget_reply(m.group('close'), address)   # and lend it on navi": the close reader's own next step keeps the half (scan 2026-11-14 C4)
+        opts = ((r or {}).get('widget') or {}).get('options') or [] if isinstance((r or {}).get('widget'), dict) and r['widget'].get('type') == 'choose' else []
+        if opts and all(re.match(r'(?i)(?:close|reduce)\b', str(o.get('ask') or '')) for o in opts):   # "close everything, keep my doge and lend
+            for o in opts:                           # it on navi": which position to close — each choice keeps the lend (review 2026-11-28)
+                o['ask'] = '%s then %s' % (o['ask'], m.group('lend'))
+            return r
         if r and isinstance(r.get('widget'), dict) and str(r['widget'].get('type', '')).startswith('perp'):
             if r['widget'].get('type') == 'perpclose':     # the page sends it once the close has landed (2026-11-11)
                 r['text'] = re.sub(r'\s*When it has closed,.*$', '', r.get('text') or '') + ' When it has closed, lending what it frees comes up for its own approval.'
@@ -542,6 +592,12 @@ QUOTE_HINT_RE = re.compile(r"\bquote\b|\bwould\s+(?:become|be|turn\s+into|get\s+
                            r"|\bwhat\s+would\s+(?:arrive|come\s+out|i\s+get)\b|\bpricing\s+it\b|\bhow\s+much\s+[A-Za-z][A-Za-z0-9]{1,9}\s+is\s+\d"
                            r"|^\s*\$?\d+(?:\.\d+)?\s*[A-Za-z][A-Za-z0-9]{1,9}\s+(?:in|to|into)\s+[A-Za-z][A-Za-z0-9]{1,9}\s*\?\s*$", re.I)
 CHART_WORD_RE = re.compile(r"\b(?:chart|graph|candles?|price\s+line)\b", re.I)
+# a chart / funding question's own words: what is left is its market slot (kivy/marketq.py)
+CHART_OWN = {'chart', 'charts', 'graph', 'graphs', 'candle', 'candles', 'candlestick', 'candlesticks', 'price', 'line', 'daily', 'weekly', 'hourly',
+             'min', 'mins', 'minute', 'minutes', 'hr', 'hrs', 'hour', 'hours', 'day', 'days', 'wk', 'week', 'weeks', 'one', 'timeframe',
+             '1m', '5m', '15m', '30m', '1h', '4h', '1d', '3d', '1w', 'm', 'h', 'd', 'w'}
+FUNDING_OWN = {'funding', 'fundings', 'rate', 'rates', 'fee', 'fees', 'per', 'hour', 'hourly', 'paid', 'paying', 'pay', 'pays', 'longs', 'shorts',
+               'positive', 'negative', 'high', 'higher', 'low', 'lower', 'earn', 'earning', 'receive', 'receiving', 'charged', 'charging'}
 TF_WORDS = [(r'\b1\s*(?:m|min|minute)\b', '1m'), (r'\b15\s*(?:m|min|mins|minutes?)\b', '15m'), (r'\b30\s*(?:m|min|mins|minutes?)\b', '30m'),
             (r'\b(?:1\s*(?:h|hr|hour)|hourly|one\s+hour)\b', '1h'), (r'\b4\s*(?:h|hrs?|hours?)\b', '4h'), (r'\b(?:1\s*(?:d|day)|daily|one\s+day)\b', '1d'),
             (r'\b3\s*(?:d|days?)\b', '3d'), (r'\b(?:1\s*(?:w|wk|week)|weekly|one\s+week)\b', '1w')]
@@ -560,7 +616,27 @@ def holding_value(address, c):
             'total_usd': have * px + sum(x['usd'] for x in lent)}
 
 
-def source_answers(msg, address):
+# a chart asked for without a coin ("show me the graph", right after Kivy offered "I can show the chart"): the coin the chat
+# was just about — a ticker written in capitals (SUI, BTC) or a common coin name typed in any case — newest turn first
+# (2026-11-18: "show me the graph" got an empty answer, "show me the chart" read Chart as a market)
+CHART_COINS = {'SUI', 'BTC', 'ETH', 'SOL', 'WAL', 'DEEP', 'XRP', 'DOGE', 'BNB', 'HYPE', 'GOLD', 'SILVER', 'OIL'}
+CHART_HIST_STOP = {'USD', 'USDC', 'USDT', 'UTC', 'APY', 'APR', 'OK', 'AI', 'PTB', 'TX', 'NAVI', 'SDK', 'ID', 'FAQ', 'KYC', 'DEX', 'TVL'}
+
+
+def chart_from_history(history):
+    for h in reversed((history or [])[-6:]):
+        t = str((h or {}).get('text') or (h or {}).get('content') or '')
+        for w in re.findall(r'\b[A-Za-z][A-Za-z0-9]{1,9}\b', t):
+            up = w.upper()
+            if up in CHART_HIST_STOP or not (w.isupper() or up in CHART_COINS):
+                continue
+            sym = chart_symbol(up)
+            if sym:
+                return sym
+    return None
+
+
+def source_answers(msg, address, history=None):
     """Common questions answered from the source — live rates, the wallet's own positions, the router's quote, Aftermath's
     candles — never the AI (2026-10-31: "it should be called from source"). None = not one of these."""
     low = msg.lower()
@@ -569,11 +645,21 @@ def source_answers(msg, address):
         or re.search(r'\b(?:from|out\s+of)\b.{1,60}\b(?:to|into|in|on)\b', msg, re.I) and G_VERB_RE.search(msg)   # a move from one place to another is an order
     # a chart with a timeframe, or in a beginner's words: "chart sui 4h", "btc daily chart", "could I see the SUI price line?"
     if CHART_WORD_RE.search(msg) and not trade and not re.search(r'\$\s*\d|\d\s*x\b|\b(?:long|short)\s+[a-z]', msg, re.I):
-        sym = next((chart_symbol(w) for w in words if w.lower() not in TRADE_STOP | {'chart', 'graph', 'price', 'line', 'see', 'show', 'candle', 'candles',
-                                                                                  'daily', 'weekly', 'hourly', 'could', 'can', 'the', 'not', 'buy', 'sell', 'asking',
-                                                                                  'anything', 'ready', 'whenever', 'you', 'please', 'me', 'let', 'look'} and chart_symbol(w)), None)
+        tf = next((t for pat, t in TF_WORDS if re.search(pat, low)), '15m')
+        mq = MKTQ.read(msg, CHART_OWN)                 # "chart dogecoin": a full name from the one table, with the order rules (2026-11-27)
+        fw = None if mq else next((w for w in words if w.lower() not in TRADE_STOP | {'chart', 'graph', 'price', 'line', 'see', 'show', 'candle', 'candles',
+                                                                                 'daily', 'weekly', 'hourly', 'could', 'can', 'the', 'not', 'buy', 'sell', 'asking',
+                                                                                 'anything', 'ready', 'whenever', 'you', 'please', 'me', 'let', 'look'} and chart_symbol(w)), None)
+        ma = MKTQ.ask(mq or MKTQ.amb(fw), lambda x: 'chart %s%s' % (x, '' if tf == '15m' else ' ' + tf))
+        if ma:                                         # "chart spx" / "chart oil" ask which one, a word anywhere too; "chart dogecoins": "Did you mean DOGE?"
+            return ma
+        sym = MKTQ.sym(mq) or (chart_symbol(fw) if fw else None)
+        if not sym and not re.search(r'\bmy\b', low):
+            sym = chart_from_history(history)
+            if not sym:                                # no coin anywhere: ask which, never guess and never send it to the AI
+                return {'text': 'Which chart?', 'widget': {'type': 'choose', 'options': [
+                    {'label': s, 'ask': 'show %s chart' % s.lower()} for s in ('SUI', 'BTC', 'ETH', 'SOL', 'WAL', 'DEEP')]}}
         if sym:
-            tf = next((t for pat, t in TF_WORDS if re.search(pat, low)), '15m')
             img = None
             try:
                 img = perp_market(sym).get('image')
@@ -688,9 +774,12 @@ def source_answers(msg, address):
                 sub_ = re.search(r'\b(ember|matrixdock|prime|high\s+yield|main)\b', low)
                 mine = [r for r in rows if str(r['market']).startswith(proto) and (not sub_ or sub_.group(1).split()[0] in name(r).lower())]
                 best = rows[0]
-                if not mine:
-                    return {'text': '%s doesn\'t list %s%s. The best %s rate right now is %s at %.2f%% a year.' % (
-                        'NAVI' if proto == 'navi' else 'Suilend', disp(tok), (' in a %s market' % sub_.group(1).title() if sub_ else ''), disp(tok), name(best), float(best['total_apr'])),
+                if not mine:                          # its markets for the coin paused / updating: said, never "doesn't list" (2026-11-26)
+                    off = [r for r in lend_rates_all() if r.get('paused') and str(r['market']).startswith(proto) and (not sub_ or sub_.group(1).split()[0] in name(r).lower())
+                           and str({'USDSUI': 'USDsui'}.get(r.get('token'), r.get('token')) or r['asset']).lower() == tok.lower()]
+                    why = PAUSED.closed_why(off[0]['market']) if off else ''
+                    return {'text': (why + ' ' if why else '%s doesn\'t list %s%s. ' % ('NAVI' if proto == 'navi' else 'Suilend', disp(tok), (' in a %s market' % sub_.group(1).title() if sub_ else '')))
+                            + 'The best %s rate right now is %s at %.2f%% a year.' % (disp(tok), name(best), float(best['total_apr'])),
                         'widget': {'type': 'choose', 'options': [{'label': 'Lend %s on %s' % (disp(tok), name(best)), 'sub': '%.2f%% a year' % float(best['total_apr']),
                                                                   'ask': 'lend %s on %s' % (disp(tok), name(best))}]}}
                 text = '%s on %s right now:\n%s' % (disp(tok), 'NAVI' if proto == 'navi' else 'Suilend', '\n'.join('• %s — %.2f%% a year' % (name(r), float(r['total_apr'])) for r in mine[:4]))
@@ -793,8 +882,14 @@ def quick_answers(msg, address):
         except Exception:
             pass
     # "what is the funding rate on btc?" — the live number
-    if FUNDING_Q_RE.search(msg) and re.search(r'\b(?:what|how\s+much|current|rate|now)\b', low):
-        sym = next((chart_symbol(w) for w in TICKER_WORD_RE.findall(msg) if w.lower() not in TRADE_STOP | {'funding', 'what', 'rate', 'how', 'much', 'is', 'on', 'now', 'current'} and chart_symbol(w)), None)
+    mq = MKTQ.read(msg, FUNDING_OWN) if FUNDING_Q_RE.search(msg) else None   # "dogecoin funding rate": a full name from the one table (2026-11-27)
+    if FUNDING_Q_RE.search(msg) and (re.search(r'\b(?:what|how\s+much|current|rate|now)\b', low) or mq):   # "dogecoin funding", "funding on dogecoin":
+        fw = None if mq else next((w for w in TICKER_WORD_RE.findall(msg) if w.lower() not in TRADE_STOP | {'funding', 'what', 'rate', 'how', 'much', 'is', 'on', 'now', 'current'}
+                                   and chart_symbol(w)), None)   # nothing but funding and a market is a funding question too (review 2026-11-28)
+        ma = MKTQ.ask(mq or MKTQ.amb(fw), lambda x: '%s funding rate' % x)   # spx / oil ask which, wherever they stand
+        if ma:
+            return ma
+        sym = MKTQ.sym(mq) or (chart_symbol(fw) if fw else None)
         if sym:
             r = next((x for x in perp_market_list() if x['symbol'] == sym), None)
             if r and r.get('funding') is not None:
@@ -812,7 +907,7 @@ from .perps import (  # noqa: E402
     BANK_RE, FUNDING_Q_RE, TRADE_STOP, chart_symbol, fmt_px, num_plain, perp_account, perp_market,
     perp_market_list)
 from .journeys import DEFINE_Q_RE, EARN_RE, best_reply  # noqa: E402
-from .hygiene import ADVICE_RE, SEED_ASK_RE  # noqa: E402
+from .hygiene import ADVICE_RE, RAW_ERR_RE, SEED_ASK_RE  # noqa: E402
 from .readguard import G_VERB_RE, POLITE_RE, _gcoin  # noqa: E402
 from .check2 import intent_actions  # noqa: E402
 from .chainreads import (  # noqa: E402
@@ -822,4 +917,6 @@ from .lending import (  # noqa: E402
     LEND_MKTS, LEND_WORD_RE, coin_change, coin_px, lend_collateral, lend_positions_rows, lend_rates, lend_rates_all,
     lend_rows_for, lend_token, market_only, spendable, withdraw_card)
 from .chains import MKT_EXACT, chain_market, fam_pick  # noqa: E402
+from . import paused as PAUSED  # noqa: E402
+from . import marketq as MKTQ  # noqa: E402
 from .txreads import kivy_fee, swap_quote  # noqa: E402

@@ -1,4 +1,4 @@
-"""Prices, coins, balances, the guard, chain reads: Bluefin + Tatum, Sui GraphQL, gRPC (Section 13).
+"""Prices, coins, balances, the guard, chain reads: Bluefin + Aftermath, Sui GraphQL, gRPC (Section 13).
 
 Moved verbatim out of site/server.py (server split 2, 2026-11-14); server.py imports every name back, so callers
 and tests that use them through server.py (S.name, kivy.seam) are unchanged."""
@@ -10,28 +10,30 @@ import json
 import math
 import os
 import re
-import socket
 import threading
 import time
 import urllib.request
+from concurrent.futures import Future
 from pathlib import Path
-from . import settings as SETTINGS
+from . import chaindoor as DOOR
 from . import perpacct as PERPACCT
+from . import reqid
 from .settings import BUILDER
 from .settings import DATA
 from .config import K, SPOT_IN
-from .policy import type_key
+from .policy import PayeeRefused, payees_refusal, type_key
+from .upstream import _DIRTY
 from .upstream import lend_cli
 
 
-# ── Section 13: prices, coins, balances, the guard, chain reads — Bluefin tickers + Tatum (fallback prices), Aftermath
-#    price-info (coin types), Sui GraphQL (knowledge 'graphql' URL) with gRPC via builder.ts as backup; used by cards,
+# ── Section 13: prices, coins, balances, the guard, chain reads — Bluefin tickers, Aftermath price-info (backup prices,
+#    coin types), Sui GraphQL (knowledge 'graphql' URL) with gRPC via builder.ts as backup; used by cards,
 #    plans, the AI tools and GET /api/balances ──
 _PX = {'t': 0.0, 'p': {}}
 
 
 def prices():
-    """USD marks from Bluefin's public tickers (read-only, cached a minute)."""
+    """USD marks from Bluefin's public tickers, Aftermath's price API for any coin Bluefin misses (read-only, cached a minute)."""
     if time.time() - _PX['t'] < 60 and _PX['p']:
         return _PX['p']
     p = {'USDC': 1.0}
@@ -50,8 +52,8 @@ def prices():
     except Exception:
         pass
     miss = [a for a in ASSETS if a not in p]
-    if miss:                                             # Bluefin down or missing a coin: Tatum (CoinGecko) as the backup
-        p.update(tatum_rates(miss))
+    if miss:                                             # Bluefin down or missing a coin: Aftermath's price API as the backup
+        p.update(backup_prices(miss))
     now = time.time()
     for a in p:
         _PX.setdefault('seen', {})[a] = now              # when each price last came from a live source
@@ -63,46 +65,18 @@ def prices():
     return p
 
 
-TATUM_KEY = SETTINGS.key_file('tatum.key')         # systemd credentials (root-only /opt/kivy/keys) or the data folder (2026-11-14)
-_TATUM = {'skip': {}, 'ip': None, 'ip_t': 0.0}
-
-
-# The Tatum key file sits in the data folder (never logged); used only by tatum_rates.
-def tatum_get(path, timeout=8):
-    """GET api.tatum.io over IPv4 (the key's allowlist has only the server's IPv4 address; IPv6 gets 403)."""
-    import http.client, socket, ssl
-    if not TATUM_KEY.exists():
-        raise RuntimeError('no Tatum key')
-    if not _TATUM['ip'] or time.time() - _TATUM['ip_t'] > 600:
-        _TATUM.update(ip=socket.getaddrinfo('api.tatum.io', 443, socket.AF_INET, socket.SOCK_STREAM)[0][4][0], ip_t=time.time())
-    class C(http.client.HTTPSConnection):
-        def connect(self):
-            self.sock = ssl.create_default_context().wrap_socket(socket.create_connection((_TATUM['ip'], 443), timeout), server_hostname='api.tatum.io')
-    c = C('api.tatum.io', timeout=timeout)
-    c.request('GET', path, headers={'x-api-key': TATUM_KEY.read_text().strip(), 'User-Agent': 'kivy/1'})
-    r = c.getresponse()
-    return r.status, json.loads(r.read() or b'{}')
-
-
-# Called by prices() for coins Bluefin has no ticker for.
-def tatum_rates(syms):
-    """{SYM: usd} from Tatum's price API for the coins its plan covers (free: SUI, USDC, BTC, ETH, SOL; DEEP/WAL need a paid plan,
-    so a 402 benches that coin for a day). Backup only: display prices, never the guard."""
-    out = {}
+# Called by prices() for coins Bluefin has no ticker for. Tatum's price API did this until 2026-11-27 (the owner, decision 6:
+# Tatum removed); its free plan priced only 4 of the 7 coins, Aftermath prices all 7 and coin_px already used it.
+def backup_prices(syms):
+    """{SYM: usd} from Aftermath's price API (token_prices), by each coin's MAINNET type: the marks are mainnet's on testnet
+    too, as Bluefin's are. Only a price under a minute old counts as live, as Bluefin's, so prices()' 10-minute rule for
+    old marks stays exact. {} when Aftermath is down too."""
+    by_type = {}
     for a in syms:
-        if _TATUM['skip'].get(a, 0) > time.time():
-            continue
-        try:
-            st, d = tatum_get('/v4/data/rate/symbol?symbol=%s&basePair=USD' % urllib.parse.quote(a))
-            if st == 200 and float(d.get('value') or 0) > 0:
-                out[a] = float(d['value'])
-            elif st in (402, 404):                       # not in the plan / unknown coin
-                _TATUM['skip'][a] = time.time() + 86400
-            elif st == 403:                              # key or allowlist problem: try again in 10 minutes
-                _TATUM['skip'][a] = time.time() + 600
-        except Exception:
-            pass
-    return out
+        t = ((K().get('coins') or {}).get(a) or {}).get('type')
+        if t:
+            by_type[t] = a
+    return {by_type[t]: px for t, px in token_prices(list(by_type), max_age=60).items()}
 
 
 ADDR_RE = re.compile(r'^0x[0-9a-fA-F]{64}$')
@@ -280,7 +254,9 @@ GUARD_GAS_MIST = 100_000_000        # most net SUI a Kivy transaction may spend 
 def guard(out=None, recv=None, ctokens=False, pay=None, gas=GUARD_GAS_MIST):
     """What the approved action may do to the user's wallet. The browser simulates the final transaction
     and refuses to sign if it spends more than `out`, receives less than `recv`, spends other coins,
-    or moves the user's objects to someone else (audit T11: a successful simulation is not enough)."""
+    or moves the user's objects to someone else (audit T11: a successful simulation is not enough).
+    A payment to an address no one can own raises PayeeRefused (2026-11-26): every route that pays someone makes its guard
+    here, so a route that forgot to ask payee_refusal is still refused (the Handler answers 422 with the reason)."""
     return {'out': out or {}, 'in': recv or {}, 'ctokens': ctokens, 'pay': pay_with_max(pay), 'gas': str(gas)}
 
 
@@ -291,6 +267,9 @@ def pay_with_max(pay):
     if pay is None:
         return None
     ps = [dict(p, max=str(p['max'] if p.get('max') is not None else p['amount'])) for p in (pay if isinstance(pay, list) else [pay])]
+    why = payees_refusal((p.get('address'), '') for p in ps)
+    if why:                                          # fail closed: never a guard that approves a payment to such an address
+        raise PayeeRefused(why)
     return ps if isinstance(pay, list) else ps[0]
 
 
@@ -324,10 +303,10 @@ def grpc_backup(cmd, *args, timeout=15):
     return d
 
 
-# Chain gateway shadow mode (2026-11-12, "chain gateway A"; shadow.py): the reads below stay the source of truth; after
-# each one, shadow_note() hands the answer to a background checker that asks the gateway (kivy-chain, :8798) the same
-# question and counts whether they agree. It never blocks, never raises and changes no answer. A copy of this file without
-# shadow.py runs without it. Review: GET /internal/shadow, the "kivy shadow:" lines. Cutover = the owner's OK, not before.
+# Chain gateway: since 2026-11-25 (the owner "A") balances ask it first and the send check + transaction details have it as backup
+# (kivy/chaindoor.py says what asks whom and why). The comparison of every read (shadow.py) is off; KIVY_SHADOW=1 in the unit
+# starts it again for a while (e.g. before a new provider is trusted): shadow_note() hands a Sui GraphQL answer to the
+# background checker. It never blocks, never raises and changes no answer. A copy of this file without shadow.py runs without it.
 try:
     import shadow as SHADOW  # noqa: E402
 except ImportError:
@@ -344,38 +323,47 @@ def shadow_note(route, params, truth):
 
 
 # One Sui GraphQL query (URL from knowledge/kivy.json 'graphql' for the network); raises on GraphQL errors.
-def gql(query, variables=None):
+def gql(query, variables=None, timeout=15):
     url = K()['graphql'][NET()]
     req = urllib.request.Request(url, data=json.dumps({'query': query, 'variables': variables or {}}).encode(),
                                  headers={'Content-Type': 'application/json', 'User-Agent': 'kivy/1'})
-    out = json.load(urllib.request.urlopen(req, timeout=15))
+    out = json.load(urllib.request.urlopen(req, timeout=timeout))
     if out.get('errors'):
         raise RuntimeError(str(out['errors'])[:200])
     return out['data']
 
 
+def gql_balances(address):
+    """Every page of a wallet's coins from Sui GraphQL -> [(coin type, amount as text)]."""
+    rows, cur = [], None
+    for _ in range(10):
+        d = gql('query($a: SuiAddress!, $c: String) { address(address: $a) { balances(first: 50, after: $c) { pageInfo { hasNextPage endCursor } nodes { coinType { repr } totalBalance } } } }', {'a': address, 'c': cur})
+        bl = (d.get('address') or {}).get('balances') or {}
+        rows += [(n['coinType']['repr'], n['totalBalance']) for n in bl.get('nodes') or []]
+        if not (bl.get('pageInfo') or {}).get('hasNextPage'):
+            break
+        cur = bl['pageInfo']['endCursor']
+    return rows
+
+
 def balances(address):
-    """{SYMBOL: amount} for Kivy's coins at `address` on the current network. Read-only, cached 20s."""
+    """{SYMBOL: amount} for Kivy's coins at `address` on the current network. Read-only, cached 20 s — never a copy read before
+    the wallet's last transaction landed, and 3 s at most when read within 15 s after it (that node may have been a moment behind)."""
     if not address or not ADDR_RE.match(address):
         return None
-    hit = _BAL.get((NET(), address))
-    if hit and time.time() - hit[0] < 20:
+    hit, t0, dirty = _BAL.get((NET(), address)), time.time(), _DIRTY.get(address.lower(), 0)   # hit: (read ended, coins, read began)
+    if hit and hit[-1 if len(hit) > 2 else 0] > dirty and t0 - hit[0] < (3 if hit[0] - dirty < 15 else 20):
         return hit[1]
     coins = COINS()
     by_type = {v['type']: (sym, int(v['decimals'])) for sym, v in coins.items()}
     norm = lambda t: re.sub(r'^0x0*', '0x', t)            # 0x000…02::sui::SUI == 0x2::sui::SUI
     by_type.update({norm(t): v for t, v in list(by_type.items())})
     out = {sym: 0.0 for sym in coins}
-    try:                                                 # GraphQL first (JSON-RPC is being retired); every page of coins
-        rows, cur = [], None
-        for _ in range(10):
-            d = gql('query($a: SuiAddress!, $c: String) { address(address: $a) { balances(first: 50, after: $c) { pageInfo { hasNextPage endCursor } nodes { coinType { repr } totalBalance } } } }', {'a': address, 'c': cur})
-            bl = (d.get('address') or {}).get('balances') or {}
-            rows += [(n['coinType']['repr'], n['totalBalance']) for n in bl.get('nodes') or []]
-            if not (bl.get('pageInfo') or {}).get('hasNextPage'):
-                break
-            cur = bl['pageInfo']['endCursor']
-        shadow_note('balances', {'a': address}, rows)
+    rows = DOOR.balances(address)                        # the chain gateway; None (off, down, slow, incomplete) = the path below
+    try:
+        if rows is None:
+            rows = gql_balances(address)
+            shadow_note('balances', {'a': address}, rows)
     except Exception:
         if NET() != 'mainnet':
             raise
@@ -384,8 +372,8 @@ def balances(address):
         hit_t = by_type.get(t) or by_type.get(norm(t or ''))
         if hit_t:
             out[hit_t[0]] = int(amt or 0) / 10 ** hit_t[1]
-    _BAL[(NET(), address)] = (time.time(), out)
-    _BAL[('raw', NET(), address)] = (time.time(), rows)
+    _BAL[(NET(), address)] = (time.time(), out, t0)      # one that BEGAN before a transaction landed is not reused after it
+    _BAL[('raw', NET(), address)] = (time.time(), rows, t0)
     return out
 
 
@@ -431,9 +419,44 @@ def other_balances(address):
         x['px'] = px.get(x['type']) or coin_px(x['sym'])
     return out
 
+# The rewards read of the balance answers (load easing item 6, 2026-11-27): the wallet panel no longer reads rewards at connect
+# for a wallet with nothing lent, so these answers often pay for it themselves (~15 chain calls). It runs beside the positions
+# read instead of after it, and is waited for at most REWARDS_WAIT s from the start: a slow one leaves the rewards line out
+# (best effort; one that ends within its own REWARDS_WAIT + 5 s still fills the 5-minute copy for the next answer), never the
+# answer late. At most 4 at once: under load a read that can't start at once is not made, never queued. Each runs in a daemon
+# thread with the request's id (review 2026-11-27): a stop of kivy-site never waits for one (systemd kills it at 30 s), a hung
+# builder frees its place within the read's own timeout, and the builder's log line for it names the request.
+_REWARDS_SLOTS = threading.BoundedSemaphore(4)
+REWARDS_WAIT = 5
+
+
+def _rewards_soon(address):
+    """The rewards read, started now in a daemon thread of its own: its Future, or None when 4 are running already."""
+    if not _REWARDS_SLOTS.acquire(blocking=False):
+        return None
+    fut, rid = Future(), reqid.current()
+
+    def run():
+        reqid.adopt(rid)
+        try:
+            fut.set_result(lend_cli('rewards', address, timeout=REWARDS_WAIT + 5))
+        except Exception as exc:
+            fut.set_exception(exc)
+        finally:
+            _REWARDS_SLOTS.release()
+    try:
+        threading.Thread(target=run, daemon=True, name='kivy-rewards').start()
+    except RuntimeError:                                 # no thread to be had: no rewards read this time, and its place is not lost
+        _REWARDS_SLOTS.release()
+        return None
+    return fut
+
+
 def defi_positions(address):
     """USDC lent through any of Kivy's markets, plus rewards waiting — best effort, never blocks a balance."""
     out = {'lent': [], 'rewards_usd': 0.0}
+    t0 = time.time()
+    rw = _rewards_soon(address)
     try:
         pos = lend_positions(address)
         for p in PROTOS:
@@ -444,8 +467,12 @@ def defi_positions(address):
         pass
     for x in other_lent(address):                        # SUI, vSUI, USDsui… lent too
         out['lent'].append({'market': x['name'], 'usdc': 0, 'apr': x['total'], 'coin': x['coin'], 'amount': x['lent'], 'usd': x['lent'] * x['px']})
-    try:
-        out['rewards_usd'] = float(lend_cli('rewards', address).get('usd') or 0)
+    out['rewards_read'] = False                          # slow, failed or 4 reads running already: no rewards line this time, and
+    try:                                                 # the AI's tool says "not read", never $0
+        r = rw.result(timeout=max(0.2, REWARDS_WAIT - (time.time() - t0))) if rw is not None else None
+        if isinstance(r, dict) and r.get('ok') is not False:   # the builder's error answer ({ok: false}) is no reading either
+            out['rewards_usd'] = float(r.get('usd') or 0)
+            out['rewards_read'] = True
     except Exception:
         pass
     try:

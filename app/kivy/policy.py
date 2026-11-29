@@ -1,4 +1,4 @@
-"""Kivy's policy readers: the program allowlist and the call rules (site/kivy_pkgs.json), checked on every built transaction before its card goes out (pkg_watch, call_watch), plus the address helpers they use.
+"""Kivy's policy readers: the program allowlist and the call rules (site/kivy_pkgs.json), checked on every built transaction before its card goes out (pkg_watch, call_watch), plus the address helpers they use, and the addresses no payment may go to (payee_refusal, 2026-11-26).
 
 Moved verbatim out of site/server.py (architecture programme change 3, 2026-11-14); server.py imports these names back,
 so callers and tests that use them through server.py are unchanged."""
@@ -158,6 +158,65 @@ def normaddr(a):
         return '0x%064x' % int(str(a), 16)
     except Exception:
         return str(a).lower()
+
+
+# ── Addresses no one can own (2026-11-26 "refuse"; item 4 of the 11-26 recommendations) ──
+# A wallet's address is a hash of its key, so no key gives an address whose first 32 hex characters are zeros. That range holds
+# Sui's zero address (the sender of every system transaction, so it always "has activity" and the Send card showed it green) and
+# Sui's own programs and system objects; a coin sent there can never be used again (0x0 alone holds 2,831 SUI + 164 USDC sent by
+# mistake). The rule reads nothing, so it can't fail open. Every send path asks it right after the recipient is known, guard()
+# refuses such a payment in any guard (PayeeRefused), and the page's check 1 refuses one too (src/check1.js payeeWhy, the same
+# rule). Shared cases: tests/policy_vectors.json "payees". What each named address is was read on chain on 2026-11-26 (public Sui
+# GraphQL); none of those objects' programs has a function that takes a coin sent to it back out.
+SYSTEM_ADDRS = {
+    '0x1': "Move's standard library, a program", '0x2': 'the Sui framework, a program', '0x3': "Sui's system program",
+    '0xb': 'the Sui bridge program', '0xdee9': 'the original DeepBook program',
+    '0x5': "Sui's system state object", '0x6': "Sui's Clock object", '0x7': "Sui's authenticator state object",
+    '0x8': "Sui's randomness object", '0x9': 'the Sui bridge object', '0xa': "Sui's address alias object",
+    '0xc': "Sui's coin registry object", '0xd': "Sui's display registry object", '0x403': "Sui's deny list object",
+    '0xacc': "Sui's accumulator object",
+}
+
+
+class PayeeRefused(ValueError):
+    """A payment to an address no one can own reached a guard: a route that did not ask payee_refusal first. Refused (fail closed)."""
+
+
+def _short(addr):
+    """'0x000…06' / ' 0X6 ' -> '0x6' (Sui's short form: leading zeros dropped); None when it is not 0x + 1 to 64 hex characters."""
+    m = re.fullmatch(r'0x([0-9a-f]{1,64})', str(addr or '').strip().lower())
+    return ('0x' + (m.group(1).lstrip('0') or '0')) if m else None
+
+
+def payee_refusal(addr, typed=''):
+    """Why no payment may go to `addr` ('' = it may): one plain sentence that says what the address is, never a label like "burn
+    address" (the 2026-11-01 lesson: say facts). Refused: the zero address and any address whose first 32 hex characters are zeros,
+    after padding to 64 (a real address with a few leading zeros passes). typed: what the user wrote — a .sui name or @name is
+    said first ("zero.sui points to 0x0."). Anything that is not a 0x address is not this rule's business ('')."""
+    s = _short(addr)
+    if not s or len(s) > 34:                         # 32 or fewer hex characters left = at least 32 leading zeros
+        return ''
+    if s == '0x0':
+        why = "That is Sui's zero address: no one has its key, so coins sent there are gone for good."
+    elif s in SYSTEM_ADDRS:
+        why = "%s is %s, not a wallet: coins sent there can't be taken out." % (s, SYSTEM_ADDRS[s])
+    else:
+        why = '%s is not a wallet: no one has the key to an address that starts with 32 zeros, so coins sent there are gone for good.' % s
+    t = str(typed or '').strip()
+    return '%s points to %s. %s' % (t, s, why) if t and not t.lower().startswith('0x') else why
+
+
+def payees_refusal(pairs):
+    """The first refusal among [(address, typed)] ('' = none): a plan with several recipients is refused for any one of them."""
+    return next((w for w in (payee_refusal(a, t) for a, t in pairs) if w), '')
+
+
+def short_system(t):
+    """True when `t` is a SHORT form of one of Sui's system addresses (0x0 to 0xd, 0x403, 0xacc, 0xdee9): the "isn't complete"
+    reply then says what that address is — asking for 64 characters taught people to pad 0x0 into the zero address, which built.
+    Exactly 40 hex characters is an Ethereum-style address (send_reply names it so), not a short form: 0x000…0 pasted from Ethereum."""
+    s, n = _short(t), len(str(t).strip())
+    return bool(s) and n < 66 and n != 42 and (int(s, 16) <= 0xd or s in SYSTEM_ADDRS)
 
 
 _PKG_SEEN, _PKG_SEEN_LOCK = {}, threading.Lock()

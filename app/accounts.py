@@ -1,4 +1,8 @@
-"""Kivy accounts: chat history belongs to the wallet that signed in (the owner, 2026-10-15).
+"""Kivy accounts: wallet sign-in, Terms agreements, and the chats the server kept before 2026-11-22.
+
+Since 2026-11-22 saved chats live in the user's browser; the server stores none. The files below are what it kept
+from 2026-10-15 (chat history under the signed-in wallet) until then: the page moves them into the browser on sign-in and
+deletes them here (delete_chat 'all').
 
 Sign-in: the server hands out a one-time message, the user's wallet signs it (a free
 personal-message signature, not a transaction), and we check the signature belongs to
@@ -10,7 +14,7 @@ for the address inside a valid cookie, so nobody can read anyone else's chats.
 # How it runs: imported by site/server.py inside the kivy-site service (:8772); nothing here runs on its own.
 # Routes in server.py that use it: /api/auth/challenge (challenge), /api/auth/wallet (sign_in_wallet, record_sign_in,
 # make_cookie), /api/auth/logout (log_out_everywhere), /api/me (email_from_cookie), /api/chats (list_chats),
-# /api/chats/save and /api/chats/delete (save_chat, delete_chat), /api/terms (terms_on, agreed), the Terms gate before
+# /api/chats/delete (delete_chat; /api/chats/save answers 410 since 2026-11-22), /api/terms (terms_on, agreed), the Terms gate before
 # building any transaction (agreed), and /internal/customers for the kivystats dashboard (reads customers.db read-only).
 # The "email" names below are historical: since wallet sign-in it holds the lower-case wallet address.
 # Files (all in the service's data folder): one encrypted chat file per account under chats/, the logout times file,
@@ -206,8 +210,8 @@ def _room_for_new():
     return _ROOM['ok']
 
 
-# /api/chats/save: insert or replace one chat (newest first unless index is given). server.py first refuses chats that
-# look like they contain a seed phrase or private key.
+# Insert or replace one chat (newest first unless index is given). No route calls it since 2026-11-22 (chats live in the
+# browser); kept for tests/test_chat_encryption.py until the last server copies are purged.
 def save_chat(email, chat, index=None):
     c = _clean(chat)
     if not _file(email).exists() and not _room_for_new():
@@ -223,10 +227,14 @@ def save_chat(email, chat, index=None):
         _write(email, chats)
 
 
-# /api/chats/delete
+# /api/chats/delete: one chat, or id 'all' once the page has moved them into the browser (2026-11-22); nothing left = no file
 def delete_chat(email, cid):
     with _lock:
-        _write(email, [x for x in list_chats(email) if x.get('id') != str(cid)])
+        left = [] if str(cid) == 'all' else [x for x in list_chats(email) if x.get('id') != str(cid)]
+        if left:
+            _write(email, left)
+        else:
+            _file(email).unlink(missing_ok=True)
 
 
 # ── wallet sign-in ──

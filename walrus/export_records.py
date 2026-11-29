@@ -11,7 +11,9 @@ One record per transaction Kivy built (metrics.db pipeline: plan, check 1, sign,
 check with no pipeline row (data/checks.jsonl, older ones), and one for the rule set (kivy_pkgs.json allowlist).
 Each wallet has its own space on Walrus (namespace wallet-<random id>, kept only in spaces.jsonl since 2026-11-18; older
 records are in wallet-<salted hash>); the rule set is in kivy-rules. No raw address leaves the box; old records without a wallet get it from the chain (senders.py). Records already saved
-(ledger.jsonl) are skipped, so this is safe to run again. A transaction waits for its check 2 (at most 2 hours).
+(ledger.jsonl) are skipped, so this is safe to run again. A transaction's record goes up only once check 2 proved it the wallet's
+own (item 14, 2026-11-26: a plan anyone built for any address is no record of that wallet), and never with words the page sent;
+the page's own results (simulation, check 1, signing) only when the wallet's sign-in proved it.
 Runs on its own: kivy-walrus.timer every minute, as user kivy (sync_records.sh; nothing is sent when nothing is new), so a new transaction is on Walrus ~1 minute after check 2.
   python3 export_records.py            # print the new records as JSON (upload.mjs reads this)
   python3 export_records.py --state export_state.db   # the same records, reading only what is new since the last run
@@ -20,7 +22,8 @@ Incremental (fix package 4, 2026-11-15; a reviewer page-ops scan S2): every minu
 checks.jsonl twice and all of ledger.jsonl, so its cost grew with every transaction ever made. With --state it keeps where it
 stopped in a small SQLite file (export_state.db): the ledger's and the checks log's byte offsets, the first pipeline row and
 Terms agreement not yet saved, the saved keys, and each digest's first and last check line. Each run reads only the new lines
-and rows (plus the few still waiting) and prints exactly what the full read prints, in the same order. Without a usable
+and rows (plus the few still waiting) and prints exactly what the full read prints, in the same order (one exception: a row
+whose check 2 proved it more than 2 hours after its plan is picked up by the daily rebuild below, not at once). Without a usable
 state file (not given, not writable in the service sandbox, or any error) it does the full read, as before. The state is
 rebuilt from scratch once a day and whenever a source file was replaced or shortened. Tests: tests/test_waste_20261115.py.
 """
@@ -45,7 +48,7 @@ CUSTOMERS = Path('/opt/kivy/data/customers.db')
 METRICS_DB = Path('/opt/kivy/data/metrics.db')
 CHECKS = Path('/opt/kivy/data/checks.jsonl')
 PKGS = Path('/opt/kivy/kivy_pkgs.json')
-TX_WAIT = 2 * 3600                                     # a transaction waits this long for its check 2
+TX_WAIT = 2 * 3600                                     # how long the incremental read waits for a row's proven check 2 (tx_waiting)
 
 
 # helpers: j = JSON column or None · when = unix time -> UTC text · verdict = one check's result as a sentence
@@ -151,8 +154,42 @@ def space(wh):
 PIPE_COLS = 'iid, ts, wh, kind, plan, sim, check1, sign, digest, chain, check2'
 
 
+# Records need proof (item 14, 2026-11-26; QA 2026-11-17 ATK-V2): anyone can build a plan for any address and post its page
+# checks, so a row went up after 2 hours with no check 2 at all — a stranger's words in that wallet's space for good. A row goes up
+# only once check 2 proved its transaction the wallet's own: the server writes check 2 on a row only then, and says how ('proof').
+# A check 2 without 'proof' was written before that rule (this file runs from the repo, so it can go live before the server
+# release does) and keeps the rule it was written under.
+def proven(c2):
+    return isinstance(c2, dict) and (bool(c2.get('proof')) or 'proof' not in c2)
+
+
 def tx_ready(r, done, now):
-    return 'tx:' + r[0] not in done and (r[10] or now - float(r[1]) >= TX_WAIT)  # wait for check 2 (max 2 h)
+    return 'tx:' + r[0] not in done and proven(j(r[10]))
+
+
+# the incremental read's start (pipe_from) waits only for rows that can still become a record: a row with no proven check 2
+# after TX_WAIT is settled with none, so a stranger's rows can't hold the start back for good (it grew without end: a reviewer S2)
+def tx_waiting(r, done, now):
+    return 'tx:' + r[0] not in done and (proven(j(r[10])) or now - float(r[1]) < TX_WAIT)
+
+
+# check 1 and the signing answer as the PAGE reported them: their result only, never their words — 'why' and the wallet's name
+# are visitor text (ATK-V2: "Kivy confirms this wallet sent stolen funds" went into a wallet's permanent record). And even their
+# result only when the page is known to be the wallet's own (page_known): the fingerprint proves the wallet signed what Kivy built,
+# not whose page asked for it — a build that comes out the same for anyone (a claim, a close) let a stranger's identical plan hold
+# the owner's transaction and write "Check 1: FAILED. Sign: rejected." into the owner's record for good (review 2026-11-26).
+def page_known(c2):
+    """True when the page's own results (simulation, check 1, signing) may go into the record: the wallet's sign-in proved the
+    plan (check 2 'proof'), or check 2 was written before proof existed (old rule)."""
+    return not isinstance(c2, dict) or 'proof' not in c2 or c2.get('proof') == 'sign-in'
+
+
+def page_said(c):
+    if not isinstance(c, dict):
+        return 'not recorded'
+    if 'result' in c:                                 # the signing answer
+        return c['result'] if c['result'] in ('signed', 'rejected', 'error') else 'not recorded'
+    return 'not recorded' if c.get('ok') is None else 'ok' if c.get('ok') else 'FAILED'   # check 1
 
 
 def pipeline_records(done, chain_lookup=True):
@@ -171,13 +208,12 @@ def tx_records(ready, chain_lookup=True):
         key = 'tx:' + iid
         wh = wh or found.get(digest) or ''
         plan, sim, c1, sign, chain, c2 = j(plan), j(sim), j(c1), j(sign), j(chain), j(c2)
-        s = sign or {}
+        page = ('Simulated: %s. Check 1 (before signing): %s. Sign: %s. ' % (moves(sim), page_said(c1), page_said(sign))) if page_known(c2) else ''
         text = ('Kivy security record. Transaction check, %s. Record %s. Type: %s. Plan: %s. Kivy fee: %s SUI. '
-                'Simulated: %s. Check 1 (before signing): %s. Sign: %s%s. On chain: %s, moves %s. '
+                '%sOn chain: %s, moves %s. '
                 'Check 2 (after signing, against the plan): %s.'
                 % (when(ts), ref(key), kind or '?', '; '.join(rnd(scrub(x)) for x in (plan or {}).get('steps') or []) or 'not recorded',
-                   rnd((plan or {}).get('fee_sui', 0)), moves(sim), verdict(c1), s.get('result') or 'not recorded',
-                   (' (%s)' % scrub(str(s.get('wallet')))) if s.get('wallet') else '',
+                   rnd((plan or {}).get('fee_sui', 0)), page,
                    (chain or {}).get('status') or 'not recorded', moves((chain or {}).get('moves')), verdict(c2)))
         out.append({'key': key, 'digest': digest, 'ns': space(wh), 'text': text})
     return out
@@ -286,8 +322,9 @@ def rules_record(done):
 # ── the incremental read (--state) ──
 # Exactly the records the full read prints, from only what is new. Why that is the same set (the test runs both side by side):
 #   ledger    only grows (upload.mjs appends): keys are read from the saved byte offset on; a replaced or shorter file = rebuild.
-#   pipeline  every row before the first row whose record is not saved yet (by rowid: new rows, back-filled ones too, always
-#             come after) has its key in the ledger, so the full read skips it too; rows from there on are read each run.
+#   pipeline  every row before the first row that can still become a record (by rowid: new rows, back-filled ones too, always
+#             come after) has its key in the ledger or is settled with none (no proven check 2 within TX_WAIT, item 14), so the
+#             full read skips it too; rows from there on are read each run. A proof that comes later still: the daily rebuild.
 #   checks    a line is a record when its digest has no pipeline row and its key is not saved; a line that failed either test
 #             fails it for good (saved keys stay saved; a row's digest is set once, by the first check 2 of its plan), so only
 #             new lines and the lines still waiting (cpend) are looked at. A CORRECTION depends on a digest's first and last
@@ -392,7 +429,7 @@ def _incremental(db, now):
         rows = c.execute('SELECT rowid, %s FROM pipeline WHERE rowid >= ? ORDER BY ts' % PIPE_COLS, (r0,)).fetchall()
         nxt = top + 1
         for r in sorted(rows):
-            if 'tx:' + r[1] not in done:
+            if tx_waiting(r[1:], done, now):          # the first row that can still become a record (saved, or settled: item 14)
                 nxt = r[0]
                 break
         rows = [r[1:] for r in rows]

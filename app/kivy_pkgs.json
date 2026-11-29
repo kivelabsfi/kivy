@@ -50,7 +50,16 @@
   "0x80d091096862daf4c1d4b5b62e08e783d0bfe885794655faa838478acc6e58ea",
   "0x7744b0c5093ce9856a230ba5f98cc02883335cad1e56c96b0bfb27fde269a68a",
   "0x529ab49c6bd9077fec51e0d4f39e907da03d7488b597dde9220459858ef44ce3",
-  "0x97d7469b1a1f24fa45fe50e9bc144c34bc4e101c84b8b070b6fabcf4c668419d"
+  "0x97d7469b1a1f24fa45fe50e9bc144c34bc4e101c84b8b070b6fabcf4c668419d",
+  "0xb3e30ea20b048e468ec403bce5ae63769d7b3b3ff81dbed8e4a813167bbc0089",
+  "0xaadae8013396f705a170d758854f348ac2be137cdbeb96e44e92bc52d9f739b5",
+  "0x2a2f26f891ead2fa46050b50a10c51319a9d380ec4c0ff879de4f5958a1184d7",
+  "0x256bdef56e37720bd8521ffcb484d1e5605909abb1eec7ba09b822f059b735d1",
+  "0xb2cd3c25818346bcbf2ecab545ddcb576b0cd69fe35adf4efd3628645ac6d8f7",
+  "0xfaa43b40a8f36c3cdeda4bfe4f7b2f7dbb911e4d365bc374070eeff051b3a8f7",
+  "0x5017395277ba29fbb877dd8c50c479d3c43d4e554b793c7e7bee17acef4f3665",
+  "0xe671bcb87b5316cec134833c4714990a4b66b7efe4366a9cec79518e574b9a4f",
+  "0xf036db3ea0e9a4d650d12b44b9086cc1d38b1abd25b45175bf17718cbe89d4d1"
  ],
  "names": {
   "0x1": "Move stdlib",
@@ -102,7 +111,16 @@
   "0x7744b0c5093ce9856a230ba5f98cc02883335cad1e56c96b0bfb27fde269a68a": "Aftermath route adapter v6 (router: swap_cpmm/omm*, mint/burn) — upgrade of 0x03db0f73… (v5, listed); lineage published by 0x4b02…8ace since 2025-02-24; v6 upgraded 2026-11-12 by 0x0a68…d058. Checked on chain 2026-11-14.",
   "0x529ab49c6bd9077fec51e0d4f39e907da03d7488b597dde9220459858ef44ce3": "Cetus aggregator adapter v2 (module aftermath: swap, swap_a2b, swap_b2a — Aftermath pools in Cetus routes) — upgrade of 0xb20fbe0c… (v1, listed); published 2026-11-14 09:56 by 0x2891…2c47, the publisher of Kivy's listed Cetus aggregator entries (0xffd4058a…). Checked on chain 2026-11-14 (kivy-vet-package: Cetus adapter by publisher + shape -> list); it broke every Cetus fallback for SUI/USDC.",
   "0x97d7469b1a1f24fa45fe50e9bc144c34bc4e101c84b8b070b6fabcf4c668419d": "Cetus aggregator adapter (module alphafi: swap only — AlphaFi pools in Cetus routes); published 2025-09-04 by 0xa6c8…fc2e, the publisher of Kivy's listed Cetus adapters 0x4780f708… (kriya_amm) and 0x9ee634c7…. Checked on chain 2026-11-14 (kivy-vet-package: Cetus adapter by publisher + shape -> list); it made Cetus skip e.g. USDC->SUI 1.3.",
-  "0xe54757433d663835bda85cfc89c6c44bc8d952e941affa5ae57bba0baa226c1b": "Aftermath perps v2 — upgrade of the listed 0x3ec740df (v1 -> v2, upgrade tx eJk8yV9f5p43s41PWVvbgpN7Fm3CX1bMYsYJ6FRRQbf, 2026-11-15 18:24 UTC) by the same publisher 0xf5d9a3d3…f41e, same 14 modules; checked on chain 2026-11-16"
+  "0xe54757433d663835bda85cfc89c6c44bc8d952e941affa5ae57bba0baa226c1b": "Aftermath perps v2 — upgrade of the listed 0x3ec740df (v1 -> v2, upgrade tx eJk8yV9f5p43s41PWVvbgpN7Fm3CX1bMYsYJ6FRRQbf, 2026-11-15 18:24 UTC) by the same publisher 0xf5d9a3d3…f41e, same 14 modules; checked on chain 2026-11-16",
+  "0xb3e30ea20b048e468ec403bce5ae63769d7b3b3ff81dbed8e4a813167bbc0089": "NAVI incentive_v3 (lending core v27, upgrade of 0x512f…833a v26) — publisher 0x2554…55e7 (same as v26), same 21 modules, checked on chain 2026-11-26",
+  "0xaadae8013396f705a170d758854f348ac2be137cdbeb96e44e92bc52d9f739b5": "NAVI oracle_pro v6 (upgrade of 0x4837ae94… v5) — publisher 0x39c7…39ba (same as v5), oracle_pro::update_single_price_v3 present, checked on chain 2026-11-26",
+  "0x2a2f26f891ead2fa46050b50a10c51319a9d380ec4c0ff879de4f5958a1184d7": "NAVI vaults v3 (upgrade of 0x13e1e0dd… v2; modules events, navi_vault, version) — publisher 0x8f76…f606 (same as v2), every call-rule function present, checked on chain 2026-11-26",
+  "0x256bdef56e37720bd8521ffcb484d1e5605909abb1eec7ba09b822f059b735d1": "Cetus aggregator adapter Cetus v5 — upgrade of 0x87b17d7f… v4 (same lineage 0xb1e11cea…), sent by 0x2891c6b8… (a listed version's publisher), UpgradeCap 0x082ff68d… held by 0x2891c6b8… (unchanged); CLEAN: 5 call-rule functions present with the same signature, no new calls outside the lineage and the allowlist; evidence 2026-11-28T03:53 from tools/upgrade_watch.py, listed by release.py lane 2026-11-28",
+  "0xb2cd3c25818346bcbf2ecab545ddcb576b0cd69fe35adf4efd3628645ac6d8f7": "Cetus aggregator adapter Cetus DLMM v7 — upgrade of 0x8e094a37… v6 (same lineage 0xe699497c…), sent by 0x2891c6b8… (a listed version's publisher), UpgradeCap 0xde019f9a… held by 0x2891c6b8… (unchanged); CLEAN: 3 call-rule functions present with the same signature, no new calls outside the lineage and the allowlist; evidence 2026-11-28T03:53 from tools/upgrade_watch.py, listed by release.py lane 2026-11-28",
+  "0xfaa43b40a8f36c3cdeda4bfe4f7b2f7dbb911e4d365bc374070eeff051b3a8f7": "Cetus aggregator adapter Scallop v4 — upgrade of 0xd54c9437… v3 (same lineage 0x9b7fee5a…), sent by 0x2891c6b8… (a listed version's publisher), UpgradeCap 0xbf77cd0e… held by 0x2891c6b8… (unchanged); CLEAN: 3 call-rule functions present with the same signature, no new calls outside the lineage and the allowlist; evidence 2026-11-28T03:53 from tools/upgrade_watch.py, listed by release.py lane 2026-11-28",
+  "0x5017395277ba29fbb877dd8c50c479d3c43d4e554b793c7e7bee17acef4f3665": "Aftermath router 0xf92e4e…f742 v2 — upgrade of 0xf92e4e91… v1 (same lineage 0xf92e4e91…), sent by 0x0a688805… (a new publisher), UpgradeCap 0x5c68a9ee… held by 0x0a688805… (moved); NOT clean (sent by 0x0a6888…d058, who sent none of the listed versions (0x540bba…fbad), and the UpgradeCap moved from address 0x540bba…fbad to address 0x0a6888…d058 since the listed version), listed on the owner's OK: 2026-11-29 'Go list them' (after the adapter explainer): accept Aftermath's new adapter UpgradeCap holder 0x0a6888…d058 (same functions, no new outside calls; check 1 still refuses coins sent anywhere but the user and Kivy's fee); evidence 2026-11-28T03:53 from tools/upgrade_watch.py, listed by release.py lane 2026-11-29",
+  "0xe671bcb87b5316cec134833c4714990a4b66b7efe4366a9cec79518e574b9a4f": "Aftermath router 0xfa1fbc…cb29 v11 — upgrade of 0xfa1fbcb6… v10 (same lineage 0xa92fa34c…), sent by 0x0a688805… (a new publisher), UpgradeCap 0x4f55cc14… held by 0x0a688805… (moved); NOT clean (sent by 0x0a6888…d058, who sent none of the listed versions (0x4b02b9…8ace), and the UpgradeCap moved from address 0x4b02b9…8ace to address 0x0a6888…d058 since the listed version), listed on the owner's OK: 2026-11-29 'Go list them' (after the adapter explainer): accept Aftermath's new adapter UpgradeCap holder 0x0a6888…d058 (same functions, no new outside calls; check 1 still refuses coins sent anywhere but the user and Kivy's fee); evidence 2026-11-28T03:53 from tools/upgrade_watch.py, listed by release.py lane 2026-11-29",
+  "0xf036db3ea0e9a4d650d12b44b9086cc1d38b1abd25b45175bf17718cbe89d4d1": "Aftermath router adapter Perpsplexity v10 — upgrade of 0x45c2cda7… v9 (same lineage 0xcbb0d8b9…), sent by 0x0a688805… (a new publisher), UpgradeCap 0xf2d6b796… held by 0x0a688805… (moved); NOT clean (sent by 0x0a6888…d058, who sent none of the listed versions (0x540bba…fbad), and the UpgradeCap moved from address 0x540bba…fbad to address 0x0a6888…d058 since the listed version), listed on the owner's OK: 2026-11-29 'Go list them' (after the adapter explainer): accept Aftermath's new adapter UpgradeCap holder 0x0a6888…d058 (same functions, no new outside calls; check 1 still refuses coins sent anywhere but the user and Kivy's fee); evidence 2026-11-28T03:53 from tools/upgrade_watch.py, listed by release.py lane 2026-11-29"
  },
  "calls": {
   "_about": "Call rules (2026-11-13, the owner 'Go' after the defensive review: the checks looked at WHICH PACKAGES a transaction calls, not which functions). Each kind of plan step may call only the functions listed for it. Check 1 (the page, sent as #kivy-calls), the server before a card goes out (pkg_watch) and the builder (router and perps-API replies) enforce this one table; a package must ALSO be in `packages`. A rule is '<group or 0x-address>::<module>::<function>'; '*' = any, a trailing '*' = starts with. Groups: 'fw' = 0x1 / 0x2, only the helpers in `fw` (any plan) or in a step's own list; 'swap' (the routers and their adapters) / 'lend' / 'oracle' / 'perps' = the ids in `groups`. Every listed package must be in exactly ONE group (2026-11-15, default deny: a package in no group is refused in every plan — it used to count as a swap program). So a new router adapter goes into packages AND groups.swap, a Suilend or NAVI upgrade into packages AND groups.lend. `never`: refused in every plan, whatever the package. `caps`: an object of the user's of that type (module::Struct) may be used only by a plan with one of those steps. Derived from real builds of every card kind and every Kivy transaction the team wallets sent since 2026-10-15 (reports: /srv/kivy).",
@@ -148,16 +166,25 @@
     "0x80d091096862daf4c1d4b5b62e08e783d0bfe885794655faa838478acc6e58ea",
     "0x7744b0c5093ce9856a230ba5f98cc02883335cad1e56c96b0bfb27fde269a68a",
     "0x529ab49c6bd9077fec51e0d4f39e907da03d7488b597dde9220459858ef44ce3",
-    "0x97d7469b1a1f24fa45fe50e9bc144c34bc4e101c84b8b070b6fabcf4c668419d"
+    "0x97d7469b1a1f24fa45fe50e9bc144c34bc4e101c84b8b070b6fabcf4c668419d",
+    "0x256bdef56e37720bd8521ffcb484d1e5605909abb1eec7ba09b822f059b735d1",
+    "0xb2cd3c25818346bcbf2ecab545ddcb576b0cd69fe35adf4efd3628645ac6d8f7",
+    "0xfaa43b40a8f36c3cdeda4bfe4f7b2f7dbb911e4d365bc374070eeff051b3a8f7",
+    "0x5017395277ba29fbb877dd8c50c479d3c43d4e554b793c7e7bee17acef4f3665",
+    "0xe671bcb87b5316cec134833c4714990a4b66b7efe4366a9cec79518e574b9a4f",
+    "0xf036db3ea0e9a4d650d12b44b9086cc1d38b1abd25b45175bf17718cbe89d4d1"
    ],
    "lend": [
     "0x59672975e15c58ffc9450f5236b6aa9fa2407d94b8081e634778aa01957d8c6f",
     "0xcb4f73954ee5b1429af01cd19e4175e3a93c4df3a663a65d79912b92599eb729",
     "0x512f28261c1a293f49416d8885b8d5d32bde6dd68a99a0be36fe42b248e6833a",
-    "0x13e1e0ddcf3a76cde006d530e98a0f985c446013cfedeae6dd067a2f1ea88ff5"
+    "0x13e1e0ddcf3a76cde006d530e98a0f985c446013cfedeae6dd067a2f1ea88ff5",
+    "0xb3e30ea20b048e468ec403bce5ae63769d7b3b3ff81dbed8e4a813167bbc0089",
+    "0x2a2f26f891ead2fa46050b50a10c51319a9d380ec4c0ff879de4f5958a1184d7"
    ],
    "oracle": [
-    "0x4837ae94425107554c8847721cf9954c1ad8e10520433b9e37dc11c507148bea"
+    "0x4837ae94425107554c8847721cf9954c1ad8e10520433b9e37dc11c507148bea",
+    "0xaadae8013396f705a170d758854f348ac2be137cdbeb96e44e92bc52d9f739b5"
    ],
    "perps": [
     "0x3ec740df8428aa9c93aaef7f8cc1542ac3194fd014826b51bfe245346d64efc7",

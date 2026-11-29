@@ -2,9 +2,10 @@
  * chain.ts — Kivy's Sui chain connection: ONE provider list with failover, used by two processes
  *   · builder.ts (kivy-lend, :8799) imports `grpc` for every read, build and simulation;
  *   · gateway.ts (kivy-chain, :8798) imports `grpc` + the GraphQL helpers and serves chain reads to server.py.
- * Order (2026-11-12, "chain gateway A"): Chainstack -> Triton One -> Mysten public -> Tatum (last, until cutover).
+ * Order (2026-11-12, "chain gateway A"): Chainstack -> Triton One -> Mysten public. Tatum, the old last backup, was
+ * removed at the cutover (2026-11-27, decision 6: it answered none of ~150,000 calls once Chainstack was on).
  * A provider whose key file is absent is skipped (one log line, no crash). Each process keeps its own counters, served as
- * GET /chain-stats (health checks: tools/watchdog.py, tools/services_weekly.py); `tatumOnly()` backs GET /tatum-balances.
+ * GET /chain-stats (health checks: tools/watchdog.py, tools/services_weekly.py).
  * Input: gRPC calls from the Sui SDK / GraphQL queries from gateway.ts. Output: the same chain answers, from the first
  * provider that can give them. Keys: one line per file in KEY_DIR, never printed or logged.
  * Links: @mysten/sui (SuiGrpcClient), @protobuf-ts grpc-web + grpc transports, @grpc/grpc-js (TLS channels).
@@ -16,11 +17,10 @@
 //   method not served (UNIMPLEMENTED)                   -> next provider for that method for 10 minutes (one log line), no penalty
 //   "name has expired" (sent as RESOURCE_EXHAUSTED)     -> a real answer about a SuiNS name, passed through — not a throttle
 //   transaction not found                               -> the next provider is asked too (nodes prune, and a fresh
-//                                                          transaction reaches them at different times); never Tatum
+//                                                          transaction reaches them at different times)
 //   any other answer (object not found, bad argument…)  -> a real chain answer, passed through
 // When every provider is inside its skip window the list is tried again anyway — a skip is a preference, not an outage.
 import fs from 'fs';
-import dns from 'dns';
 import { SuiGrpcClient } from '@mysten/sui/grpc';
 import { GrpcWebFetchTransport } from '@protobuf-ts/grpcweb-transport';
 import { GrpcTransport } from '@protobuf-ts/grpc-transport';
@@ -34,9 +34,8 @@ const MYSTEN_GQL = process.env.KIVY_MYSTEN_GQL || 'https://graphql.mainnet.sui.i
 const CHAINSTACK_HOST = 'sui-mainnet.core.chainstack.com';                    // gRPC :443 + /graphql, token as x-token (docs.chainstack.com/docs/sui-tooling)
 const CHAINSTACK_URL = process.env.KIVY_CHAINSTACK_URL || '';                 // set = grpc-web to this address instead of native gRPC (tests; an ops switch)
 const CHAINSTACK_GQL = process.env.KIVY_CHAINSTACK_GQL || `https://${CHAINSTACK_HOST}/graphql`;
-const TATUM_HOST = 'sui-mainnet-grpc.gateway.tatum.io';
 export const MAINNET_ID = '4btiuiMPvEENsttpZC7CZ53DruC3MAgfznDbASZ7DR6S';     // Sui mainnet's chain id (GraphQL shows its first bytes: 35834a8a)
-const ORDER = (process.env.KIVY_PROVIDERS || 'chainstack,triton,mysten,tatum').split(',').map((s) => s.trim()).filter(Boolean);
+const ORDER = (process.env.KIVY_PROVIDERS || 'chainstack,triton,mysten').split(',').map((s) => s.trim()).filter(Boolean);
 const SKIP_MS = 60_000, LIMIT_SKIP_PAID_MS = 5_000, AUTH_SKIP_MS = 600_000, NO_METHOD_MS = 600_000;
 const DOWN = new Set(['UNAVAILABLE', 'DEADLINE_EXCEEDED', 'INTERNAL', 'UNKNOWN', 'RESOURCE_EXHAUSTED', 'ABORTED']);
 const AUTH = new Set(['UNAUTHENTICATED', 'PERMISSION_DENIED']);
@@ -59,13 +58,11 @@ const short = (e: any) => scrub(String(codeOf(e) || e?.message || e)).slice(0, 1
 export type Provider = {
   name: string;
   paid: boolean;                        // on a plan with our key: its capacity is ours (the server's shadow reads go to 100%)
-  lastResort?: boolean;                 // a metered free backup (Tatum): never asked a second "not found" question
   keyFile?: string;                     // file name inside KEY_DIR; absent = the provider is skipped
   state: 'on' | 'no key' | 'bad key' | 'wrong chain';
   connect: () => Promise<RpcTransport | null> | RpcTransport | null;   // the gRPC transport (null = no key)
   verify?: boolean;                     // check the chain id once before the first use (keyed providers)
   verified?: boolean;
-  wrap?: <T>(call: () => Promise<T>) => Promise<T>;                    // provider-specific pacing (Tatum's 3 calls/s)
   gql?: { url: string; windowDays: number | null; headers: () => Record<string, string> | null };   // its GraphQL side, if it has one
   ok: number; fail: number; downUntil: number; lastError: string; lastFailAt: number; noMethod: Map<string, number>;   // method -> not asked until
   gqlOk: number; gqlFail: number; gqlDownUntil: number;
@@ -102,35 +99,6 @@ export function tritonParts(line: string): { host: string; token: string } {
 
 const mystenT = new GrpcWebFetchTransport({ baseUrl: MYSTEN });
 
-// the Tatum connection: native gRPC over IPv4 with the API key in a header (its key's allowlist has only the server's IPv4
-// address; it refuses grpc-web); null when no key is installed
-let _tatum: { t: GrpcTransport; ip: string; at: number } | null = null;
-async function tatum(p: Provider): Promise<GrpcTransport | null> {
-  if (_tatum && Date.now() - _tatum.at < 10 * 60_000) return _tatum.t;      // re-resolve the IPv4 address every 10 minutes
-  const key = readKey(p, token);
-  if (!key) return null;
-  const { address: ip } = await dns.promises.lookup(TATUM_HOST, { family: 4 });
-  if (_tatum && _tatum.ip === ip) { _tatum.at = Date.now(); return _tatum.t; }
-  try { _tatum?.t.close(); } catch {}
-  const t = new GrpcTransport({ host: `ipv4:${ip}:443`, channelCredentials: ChannelCredentials.createSsl(),
-    clientOptions: { 'grpc.ssl_target_name_override': TATUM_HOST, 'grpc.default_authority': TATUM_HOST }, meta: { 'x-api-key': key } });
-  _tatum = { t, ip, at: Date.now() };
-  return t;
-}
-// Tatum's free plan allows only a few calls a second (Suilend's reads fire dozens at once -> HTTP 429):
-// space the calls out and retry the ones it turns away
-const TATUM_RPS = Number(process.env.KIVY_TATUM_RPS || 3);
-let nextSlot = 0;
-const slot = () => { const now = Date.now(); const at = Math.max(now, nextSlot); nextSlot = at + 1000 / TATUM_RPS; return new Promise((r) => setTimeout(r, at - now)); };
-const limited = (e: any) => /429|RESOURCE_EXHAUSTED|Too Many/i.test(String(e?.code ?? '') + ' ' + String(e?.message ?? e));
-async function tatumPaced<T>(call: () => Promise<T>): Promise<T> {
-  for (let i = 0; ; i++) {
-    await slot();
-    try { return await call(); }
-    catch (e: any) { if (limited(e) && i < 5) { await new Promise((r) => setTimeout(r, 500 * (i + 1))); continue; } throw e; }
-  }
-}
-
 // one transport per keyed provider, opened on first use and kept
 const _open = new Map<string, RpcTransport | null>();
 const once = (p: Provider, make: (key: string) => RpcTransport, parse?: (line: string) => string) => () => {
@@ -159,7 +127,6 @@ const DEFS: Record<string, () => Provider> = {
     return p;
   },
   mysten: () => newProvider({ name: 'mysten', connect: () => mystenT, gql: { url: MYSTEN_GQL, windowDays: null, headers: () => ({}) } }),
-  tatum: () => { const p = newProvider({ name: 'tatum', lastResort: true, keyFile: 'tatum.key', connect: () => null, wrap: tatumPaced }); p.connect = () => tatum(p); return p; },
 };
 export const providers: Provider[] = ORDER.filter((n) => DEFS[n]).map((n) => DEFS[n]());
 // which keyed providers have a key file, known at start (the file is only read when the provider is first used)
@@ -178,7 +145,7 @@ process.on('exit', () => {
 });
 
 // ── counters (GET /chain-stats): <name>_ok / <name>_fail per provider (the old flat names stay), plus the list ──
-export const stats: Record<string, any> = { mysten_ok: 0, mysten_fail: 0, tatum_ok: 0, tatum_fail: 0, last_failover: 0, last_error: '' };
+export const stats: Record<string, any> = { mysten_ok: 0, mysten_fail: 0, last_failover: 0, last_error: '' };
 function count(p: Provider, ok: boolean, e?: any) {
   if (ok) { p.ok++; stats[p.name + '_ok'] = p.ok; return; }
   p.fail++; stats[p.name + '_fail'] = p.fail; p.lastError = short(e); p.lastFailAt = Date.now();
@@ -246,18 +213,16 @@ export class FailoverTransport implements RpcTransport {
         for (const p of this.list) {
           if (tried.has(p) || p.state !== 'on' || Date.now() < (p.noMethod.get(mkey) ?? 0)) continue;
           if (pass === 0 && Date.now() < p.downUntil) continue;
-          if (notFound && p.lastResort) continue;
           tried.add(p);
           let t: RpcTransport | null;
           try { t = await p.connect(); if (t) await checkChain(p, t); }
           catch (e: any) { if (p.state === 'on') { count(p, false, e); p.downUntil = Date.now() + SKIP_MS; } lastErr = e; continue; }
           if (!t) continue;                            // no key
           // Mysten gets the caller's options as they are; a keyed provider gets its own defaults (the key header) plus the
-          // caller's headers (the SDK's protocol-version one); Tatum, as before, only the deadline
-          const base = p.name === 'mysten' ? options : t.mergeOptions({ abort: options.abort, timeout: options.timeout, ...(p.lastResort ? {} : { meta: options.meta }) });
-          const call = () => attempt(t!, method, input, base, config.attemptMs);
+          // caller's headers (the SDK's protocol-version one)
+          const base = p.name === 'mysten' ? options : t.mergeOptions({ abort: options.abort, timeout: options.timeout, meta: options.meta });
           try {
-            const out = await (p.wrap ? p.wrap(call) : call());
+            const out = await attempt(t, method, input, base, config.attemptMs);
             count(p, true); p.downUntil = 0;
             return out;
           } catch (e: any) {
@@ -291,7 +256,7 @@ export class FailoverTransport implements RpcTransport {
 // the client every part of kivy-lend and kivy-chain uses
 export const grpc = new SuiGrpcClient({ network: 'mainnet', transport: new FailoverTransport() as any });
 
-// One provider alone, for the health checks (watchdog, the Monday services report, the gateway's /probe)
+// One provider alone, for the gateway's /probe (health; after a new key: shared/set_kivy_chainstack_key.sh)
 export async function only(name: string): Promise<SuiGrpcClient> {
   const p = providers.find((x) => x.name === name);
   if (!p) throw new Error('no such provider');
@@ -299,7 +264,6 @@ export async function only(name: string): Promise<SuiGrpcClient> {
   if (!t) throw new Error(`no ${name[0].toUpperCase() + name.slice(1)} key`);
   return new SuiGrpcClient({ network: 'mainnet', transport: t });
 }
-export const tatumOnly = () => only('tatum');
 
 // ── GraphQL (the history part: what gRPC cannot answer) ──
 // The providers that can take a GraphQL query now, in list order. windowDays = how far back its filtered transaction

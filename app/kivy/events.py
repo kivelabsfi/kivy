@@ -17,16 +17,21 @@ KINDS = {
     'kivy slow body:': ('site', 'a POST body arrived too slowly and was cut; 3 in 5 min alert'),
     'kivy check dropped:': ('site', 'check 2 queue full, a check waits (never lost); alert'),
     'kivy check narrowed:': ('site', 'check 2 could not check one part (e.g. lent amount); alert'),
-    'kivy refused build:': ('site', 'a built transaction broke the allowlist or call rules, refused before its card; alert'),
+    'kivy refused build:': ('site', 'a built transaction broke the allowlist or call rules, or its compose plan differs from the request (kivy/composecheck.py), refused before its card; alert'),
     'kivy pkg log not written:': ('site', 'the unknown-program log could not be written (the refusal stood); alert'),
     'kivy handler error:': ('site', 'an unexpected error in a request handler; alert'),
     'kivy brain:': ('site', 'one AI answer: model, tokens, cost (counted, not alerted)'),
     'kivy perf:': ('site', 'the 5-minute timing summary per route (slow alerts)'),
     'kivy perps refused:': ('builder', 'an Aftermath perps answer did not match the request, refused; alert + fixer'),
     'kivy release:': ('site', 'site and builder run different releases (builds refused while it lasts); alert'),
-    'kivy ledger:': ('site', 'the ledger dual-write compare; a non-zero difference alerts'),
-    'kivy plan shadow:': ('site', 'plan-first shadow: the request-only plan differs from today\'s (counted, read weekly)'),
+    'kivy ledger:': ('site', 'the ledger against the old files ("compare …"; a difference alerts), where names are read from, failed writes'),
+    'kivy plan shadow:': ('site', 'plan-first shadow: the request-only plan differs from today\'s (logged once an hour per difference; its counts file was retired 2026-11-26)'),
+    'kivy canary:': ('site', 'the one fixed check of the chain gateway, every 10 minutes: the same question both ways (kivy/chaindoor.py); '
+                     'a difference or no gateway answer twice in a row, or 30 minutes of silence, alerts'),
     'kivy limits:': ('site', 'the limits store (limits.db): on at start, or off for a minute after a failure — in-memory limits meanwhile ("store" lines alert, once an hour at most)'),
+    'kivy route check: skipped': ('site', 'the AI check on a question code answered (an unclear money card, say) did not run, its answer went out unchecked: busy slots, the daily '
+                                  'cap, every model cooling / failing, timed out, the check\'s own code broke (error), or wallet sharing off (by design); '
+                                  'counted per day and reason, any not by design alerts once an hour at most (load easing item 10, 2026-11-27)'),
     'kivy refused build (builder):': ('builder', 'a build the BUILDER refused by Kivy\'s own rules (allowlist, call rules, object rule) — never one the '
                                       'user caused; alert, once an hour per route with the latest reason (fix package 6, OPS-A1)'),
     'kivy-lend build:': ('builder', 'one finished build: route, ok or refused (reason), time, request id — the request trail (not alerted; '

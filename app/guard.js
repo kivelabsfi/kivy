@@ -6,8 +6,8 @@
 // Kivy check 1 — runs in the user's browser right before the wallet opens. It simulates the exact transaction on Sui and
 // refuses it unless what would happen matches the card the user approved (the server's guard): allowlisted programs only,
 // the call rules, no publish/upgrade, no more of the user's coins out than approved, at least the promised amount in, exact
-// amounts to recipients, route-only coins only in a pure aggregator swap, no object of the user leaving the wallet,
-// account-balance spends bounded, the rules version the page loaded.
+// amounts to recipients, no payment to an address no one can own, route-only coins only in a pure aggregator swap, no object
+// of the user leaving the wallet, account-balance spends bounded, the rules version the page loaded.
 // How it runs: its own ES module since 2026-11-14 (architecture programme change 7). The page's wallet module imports
 // makeCheck1() and tools/build_page.py bundles it into /app/kivy-<n>.<hash>.js; tests import this file directly.
 // makeCheck1(document, gqlUrl, NET, pipe): the four things it takes from the page — the DOM (the #kivy-pkgs, #kivy-calls and
@@ -80,6 +80,14 @@ function callWhy(c, steps) {
   (steps || []).forEach(function (s) { rules = rules.concat(((KIVY_CALLS.steps || {})[s]) || []); });
   return rules.some(function (r) { return callRule(r, c, grp); }) ? '' : 'it calls ' + c.mod + '::' + c.fn + ', which this plan does not need';
 }
+// a payment to an address no one can own (2026-11-26): Sui's zero address, or any address whose first 32 hex characters are zeros
+// after padding to 64 — Sui's own programs and system objects; no key can produce one, so a coin sent there is gone for good. The same
+// rule as the server's payee_refusal (kivy/policy.py; shared cases: tests/policy_vectors.json "payees"). Only the guard's payments are
+// judged, never other credits (a route may pay a fee to such an address). '' = fine
+function payeeWhy(a) {
+  var m = /^0x([0-9a-f]{1,64})$/.exec(String(a == null ? '' : a).trim().toLowerCase());
+  return m && m[1].replace(/^0+/, '').length <= 32 ? 'it would pay ' + ('0x' + (m[1].replace(/^0+/, '') || '0')) + ', an address no one can own (coins sent there are gone for good)' : '';
+}
 // the user's lending keys (a Suilend account's ObligationOwnerCap, NAVI's AccountCap and vault Receipt) and perps key: used only by
 // a plan with a step that needs them (KIVY_CALLS.caps) — a swap or a send never touches them; '' = fine
 function capWhy(ty, steps) {
@@ -97,6 +105,9 @@ function checkIntent(json, g, addr) {
   // (2026-11-15, a reviewer scan page findings 10 and V12: `g.policy && …` let a guard without a version through)
   if (!KIVY_CALLS.consts || !KIVY_POLICY || !g.policy || g.policy !== KIVY_POLICY)   // rules changed since this page loaded, or unreadable (change 5)
     return Promise.reject(new Error('Kivy\'s safety rules were updated after this page loaded. Reload the page and ask again — nothing was signed.'));
+  // a payment to an address no one can own is refused before anything is simulated (2026-11-26): it can't depend on the chain answering
+  var nobody = (g.pay ? (Array.isArray(g.pay) ? g.pay : [g.pay]) : []).map(function (p) { return payeeWhy(p && p.address); }).filter(Boolean)[0];
+  if (nobody) return Promise.reject(new Error('Kivy stopped this transaction: ' + nobody + '. Nothing was signed.'));
   var calls = [], reserve = {}, odd = false, budget = null, gasOwner = null;
   return import('/vendor/sui-2.36.0.js').then(function (s) { return [s, s]; }).then(function (m) {
     var client = new m[1].SuiGraphQLClient({url: gqlUrl(NET), network: NET});
@@ -223,5 +234,5 @@ function checkIntent(json, g, addr) {
     return (t.balanceChanges || []).slice(0, 12).map(function (c) { return {a: normAddr(c.address), t: c.coinType, v: String(c.amount)}; });   // for the stats pipeline
   });
 }
-  return { normAddr, normType, ownerAddr, ownerShared, KIVY_PKGS, KIVY_CALLS, KIVY_CONSTS, ROUTER_FEE_WALLETS, AGG_PKGS, PERPS_PKGS, PULLS_VALUE, KIVY_POLICY, CALL_NEVER, callGroup, callRule, callWhy, capWhy, checkIntent };
+  return { normAddr, normType, ownerAddr, ownerShared, KIVY_PKGS, KIVY_CALLS, KIVY_CONSTS, ROUTER_FEE_WALLETS, AGG_PKGS, PERPS_PKGS, PULLS_VALUE, KIVY_POLICY, CALL_NEVER, callGroup, callRule, callWhy, capWhy, payeeWhy, checkIntent };
 }

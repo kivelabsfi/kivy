@@ -3,7 +3,7 @@
  * In operation: kivy-chain.service runs `tsx gateway.ts serve` on 127.0.0.1:8798 (never routed by the tunnel). server.py
  * asks it in SHADOW mode since 2026-11-12 (its own GraphQL reads stay the source of truth until the owner's cutover OK).
  * Input: GET /<route>?… from server.py and tools/watchdog.py. Output: JSON, {ok:true,…} or {ok:false,error} with an HTTP code.
- * Links: chain.ts (the ONE provider list: Chainstack -> Triton One -> Mysten -> Tatum; gRPC failover + GraphQL helpers),
+ * Links: chain.ts (the ONE provider list: Chainstack -> Triton One -> Mysten; gRPC failover + GraphQL helpers),
  *        txfacts.ts (check 2's facts). Design: ../reports/2026-11-12-chain-gateway.md. Tests: ../tests/test_gateway_20261112.py.
  *
  * Routes (live state over gRPC; history over GraphQL, because gRPC has no "transactions of an address"):

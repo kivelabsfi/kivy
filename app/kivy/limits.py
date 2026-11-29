@@ -28,11 +28,16 @@ AI_PER_DAY = int(os.environ.get('KIVY_AI_PER_DAY', 3000))            # hard ceil
 # Abuse limits by the REAL internet address (Cloudflare's CF-Connecting-IP; the visitor id comes from the browser and a script can
 # rotate it). Bad-actor review 2026-10-24: one script could spend the whole day's AI in ~50 minutes and leave everyone "busy".
 AI_PER_IP_MIN = int(os.environ.get('KIVY_AI_PER_IP_MIN', 12))
-# AI answers at once (review scaling study 2026-11-10, 2026-11-11 "go"): they run inside the 16 chat slots, so a slow AI
+# AI calls at once (review scaling study 2026-11-10, 2026-11-11 "go"): they run inside the 16 chat slots, so a slow AI
 # provider may hold at most half of them and code answers stay instant. Full: wait AI_SLOT_WAIT s, then AI_BUSY.
 AI_SLOTS = int(os.environ.get('KIVY_AI_SLOTS', 8))
 AI_SLOT_WAIT = 2
 _AI_SLOTS = threading.BoundedSemaphore(AI_SLOTS)
+# Room for the route check (load easing item 10, agreed 2026-11-25): when full AI answers held all 8, the quick check on an unclear
+# money card gave up silently. Full answers may now hold at most AI_ANSWER_SLOTS of the AI_SLOTS; a check may take any free one
+# and never waits. The total stays AI_SLOTS (the owner's limit, 2026-11-11).
+AI_ANSWER_SLOTS = max(1, AI_SLOTS - 2)
+_AI_ANSWERS = threading.BoundedSemaphore(AI_ANSWER_SLOTS)
 AI_PER_IP_DAY = int(os.environ.get('KIVY_AI_PER_IP_DAY', 250))      # generous for a shared office/mobile address, small next to 3,000
 HEAVY_PER_IP_MIN = int(os.environ.get('KIVY_HEAVY_PER_IP_MIN', 240))   # cards, quotes, builds, chat: per address per minute
 AUTH_PER_IP_MIN = int(os.environ.get('KIVY_AUTH_PER_IP_MIN', 20))     # sign-in (challenge + signed reply) per address per minute (W-6)
@@ -44,6 +49,40 @@ BUILDS_PER_IP_MIN = int(os.environ.get('KIVY_BUILDS_PER_IP_MIN', 30))
 BUILDS_PER_IP_DAY = int(os.environ.get('KIVY_BUILDS_PER_IP_DAY', 600))
 _IPQ = {'ai_min': {}, 'ai_day': {}, 'heavy': {}, 'wal': {}, 'day': ''}
 _IPQ_LOCK = threading.Lock()
+
+
+def ai_answer_take(wait):
+    """True when a full AI answer got one of its AI_ANSWER_SLOTS and one of the AI_SLOTS within `wait` seconds; give both back
+    with ai_answer_give()."""
+    end = time.time() + wait
+    if not _AI_ANSWERS.acquire(timeout=wait):
+        return False
+    if _AI_SLOTS.acquire(timeout=max(0.0, end - time.time())):
+        return True
+    _AI_ANSWERS.release()                            # checks hold the rest of the 8 right now
+    return False
+
+
+def ai_answer_give():
+    _AI_SLOTS.release()
+    _AI_ANSWERS.release()
+
+
+def ai_check_run(fn, *args):
+    """fn(*args) in any free AI slot: the route check never waits. Every slot taken: None, and a skip line."""
+    if not _AI_SLOTS.acquire(blocking=False):
+        route_skip('busy: all %d AI slots taken' % AI_SLOTS)
+        return None
+    try:
+        return fn(*args)
+    finally:
+        _AI_SLOTS.release()
+
+
+def route_skip(why):
+    """The route check did not run, so the code's reply went out unchecked: one line per skip with its reason (the watchdog counts
+    them by reason and alerts on any not 'by design'). brain.route_check prints its own reasons in the same form."""
+    print('kivy route check: skipped (%s)' % why, flush=True)
 
 
 _LIMIT_SEEN = {}

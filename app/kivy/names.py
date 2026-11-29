@@ -6,29 +6,51 @@ name's address is now kept NAME_TTL seconds (a name that resolves to nothing: NO
 /api/tx/* build, the Send card's check, a send's re-check — the name is asked fresh, so a name that just changed owner can
 never be built into a transaction to its old address; that fresh answer also replaces the chat's copy. The scope is per
 thread: a build on another thread never sees it, and a thread a chat reader starts resolves fresh.
+
+A name nobody typed is never resolved inside a chat answer (2026-11-25): the readers rewrite the message many times, and a rewriting that
+touched a name sent the money to somebody else ("ravi.sui" read as navi.sui). chat_scope keeps the names of the person's own words — this
+message and their earlier turns — and cached() answers "no such name" to any other.
 """
 # How it runs: imported by kivy/fallback.py (cached wraps resolve_recipient) and site/server.py (chat_scope wraps
 # code_answer). State: _NAMES, at most NAMES_MAX entries. Tests: tests/test_waste_20261115.py.
 import functools
+import re
 import threading
 import time
+import unicodedata
 
 NAME_TTL, NONE_TTL, NAMES_MAX = 60, 10, 2000
 _NAMES = {}
 _LOCK = threading.Lock()
 _SCOPE = threading.local()
+_TYPED_RE = re.compile(r'[\w.-]*@[\w.-]+|[\w-]+(?:\.[\w-]+)*\.sui\b', re.I)   # a name as typed, WHOLE: "pay@me" (pay.me.sui) is not @me, "@pay.me" not @pay
+
+
+def _core(name):
+    n = str(name or '').strip().lower().lstrip('@').strip('.-')
+    return n[:-4] if n.endswith('.sui') else n
+
+
+def said_names(msg, history=None):
+    """The names in the person's own words: this message and their earlier turns (Kivy's words and the page's [memos] do not count)."""
+    texts = [msg] + [h.get('text') or h.get('content') for h in history or [] if isinstance(h, dict) and h.get('role') == 'user']
+    plain = lambda t: ''.join(c for c in str(t or '') if unicodedata.category(c) != 'Cf')
+    return {_core(m.group(0)) for t in texts for m in _TYPED_RE.finditer(plain(t))}
 
 
 def chat_scope(fn):
-    """Marks a chat answer: name lookups made inside it (this thread only) may use the cache. Nests (code_answer recurses)."""
+    """Marks a chat answer fn(msg, history, …): name lookups made inside it (this thread only) may use the cache, and only for names the
+    person typed. Nests (code_answer recurses)."""
     @functools.wraps(fn)
     def inner(*a, **k):
-        depth = getattr(_SCOPE, 'depth', 0)
+        depth, said = getattr(_SCOPE, 'depth', 0), getattr(_SCOPE, 'said', None)
         _SCOPE.depth = depth + 1
+        if not depth:
+            _SCOPE.said = said_names(a[0], a[1] if len(a) > 1 else k.get('history')) if a else None
         try:
             return fn(*a, **k)
         finally:
-            _SCOPE.depth = depth
+            _SCOPE.depth, _SCOPE.said = depth, said
     return inner
 
 
@@ -51,6 +73,9 @@ def cached(fn):
             return fn(r)
         now = time.time()
         if in_chat():
+            if getattr(_SCOPE, 'said', None) is not None and _core(k) not in _SCOPE.said:
+                print('kivy names: a name nobody typed was not looked up', flush=True)
+                return None
             hit = _NAMES.get(k)
             if hit and now < hit[0]:
                 return hit[1]

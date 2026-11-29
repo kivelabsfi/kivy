@@ -9,6 +9,8 @@ The result is builder/perps_markets.json, which the transaction builder checks e
 upgrades are NOT trusted automatically any more (review L3, 2026-10-28): a new program version goes to
 tools/perps_pending_pkgs.json and a ⚠️ alert asks for a check; only --approve adds it to both lists. New markets of the
 trusted program are still added automatically (Telegram FYI); anything the chain does not confirm is refused and alerted.
+A listed market with no name in Kivy's name table (site/kivy/marketnames.py, read by tools/market_names_check.py) is named in the
+hourly line and said once in an alert (2026-11-26): until it has one, orders on it work by ticker only and its card has no words.
   python3 tools/sync_perps_markets.py           # update + tell the owner what changed
   python3 tools/sync_perps_markets.py --dry     # print, change nothing
   python3 tools/sync_perps_markets.py --approve # trust the pending program version(s) (after kivy-vet-package)
@@ -19,7 +21,8 @@ the read-only link /opt/kivy/kivy_pkgs.json with a stray file and say "approved"
 # run by tools/perps_fix_draft.sh; --approve by hand only.
 # Reads: Aftermath's market list (AF) and Sui GraphQL (package versions, market objects).
 # Writes: builder/perps_markets.json (read by perpGuard in builder/perps.ts before it builds any perps transaction — data
-# outside the release, KIVY_PERPS_MARKETS), tools/perps_pending_pkgs.json (upgrades waiting for approval), and with --approve
+# outside the release, KIVY_PERPS_MARKETS), tools/perps_pending_pkgs.json (upgrades waiting for approval), tools/perps_unnamed.json
+# (the markets with no name already said, so each is alerted once), and with --approve
 # the repo's site/kivy_pkgs.json (the page's check 1 and site/server.py read the copy in the LIVE RELEASE, so it reaches them
 # only with the next release). Messages go out through the shared alert sender.
 import json
@@ -29,6 +32,8 @@ import sys
 import time
 import urllib.request
 from pathlib import Path
+
+import market_names_check as NAMES                   # this folder: listed markets with no name in the name table (2026-11-26)
 
 OUT = Path('/srv/kivy/builder/perps_markets.json')
 PKGS = Path('/srv/kivy/site/kivy_pkgs.json')   # the repo's allowlist (ships in a release); never /opt/kivy
@@ -42,6 +47,8 @@ SENDER = '/srv/kivy/tools/send_alert.py'
 DRY = '--dry' in sys.argv
 APPROVE = '--approve' in sys.argv
 PENDING = Path('/srv/kivy/tools/perps_pending_pkgs.json')
+WATCH_STATE = Path('/srv/kivy/tools/.upgrade_watch_state.json')   # tools/upgrade_watch.py's state (its last chain read)
+UNNAMED = Path('/srv/kivy/tools/perps_unnamed.json')   # markets with no name already said (state, not in git)
 
 
 # POST JSON, return the parsed JSON answer (Aftermath and GraphQL calls).
@@ -66,6 +73,16 @@ def tell(text):
         return
     text = text.replace('_', '\\_').replace('*', '\\*')
     subprocess.run(['/usr/bin/python3', SENDER, text], check=False, timeout=60)
+
+
+# The upgrade watcher (tools/upgrade_watch.py, every 5 minutes since 2026-11-27) read the chain in the last 30 minutes: it alerts a new
+# perps program version itself — with its evidence, a verdict and this tool's --approve as the command, under a Ref — so this hourly
+# run does not say it a second time. False when it is not installed or stopped reading: then this run's own alert still goes out.
+def watcher_covers(path=None, now=None):
+    try:
+        return (now or time.time()) - float(json.loads(Path(path or WATCH_STATE).read_text()).get('read') or 0) < 1800
+    except (OSError, ValueError, TypeError, AttributeError):
+        return False
 
 
 # A 0x id padded to 64 hex digits, so the same id always compares equal.
@@ -117,10 +134,11 @@ def main():
         raise SystemExit('the program lineage did not start at the original version — keeping the old list')
     packages = [norm(n['address']) for n in nodes]
     # 2. the markets Aftermath lists, each confirmed on chain
-    listed = {}
+    listed, kivy_sym = {}, {}
     for m in post(AF, {'collateralCoinType': USDC}).get('markets') or []:
         sym = str(m['marketParams']['baseAssetSymbol']).replace('USD', '', 1) if str(m['marketParams']['baseAssetSymbol']).endswith('USD') else str(m['marketParams']['baseAssetSymbol'])
         listed[sym.upper()] = norm(m['objectId'])
+        kivy_sym[sym.upper()] = NAMES.kivy_symbol(m['marketParams']['baseAssetSymbol'])   # the chat's symbol (USDJPY, where this list says JPYUSD)
     want = 'ClearingHouse<%s>' % USDC
     ok, bad = {}, {}
     items = list(listed.items())
@@ -152,8 +170,13 @@ def main():
     doc = {'_about': 'Written by tools/sync_perps_markets.py: Aftermath perps markets and program versions, each confirmed on chain. '
                      'The builder refuses any perps transaction outside this list.',
            'at': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()), 'original': norm(ORIGINAL), 'packages': packages, 'markets': ok}
-    print('confirmed %d markets, %d trusted program version(s); new %s; changed %s; gone %s; refused %s; program waiting for approval %s; approved now %s'
-          % (len(ok), len(packages), new_m, changed, gone, list(bad), new_p, approved if APPROVE else []))
+    try:                                                # the markets Kivy has no name for (a broken table never stops the list update)
+        no_name, no_words = NAMES.unnamed([kivy_sym[s] for s in ok])
+        names_line = 'no name %s; no card words %s' % (no_name, no_words)
+    except Exception as exc:
+        no_name, names_line = None, 'names check failed: %s' % str(exc)[:120]
+    print('confirmed %d markets, %d trusted program version(s); new %s; changed %s; gone %s; refused %s; program waiting for approval %s; approved now %s; %s'
+          % (len(ok), len(packages), new_m, changed, gone, list(bad), new_p, approved if APPROVE else [], names_line))
     if DRY:
         return
     if APPROVE and approved:                            # before any write (a refused path changes nothing). The builder takes it with
@@ -164,7 +187,9 @@ def main():
     if new_p != [p for p in (json.loads(PENDING.read_text()) if PENDING.exists() else [])] and (new_p or PENDING.exists()):
         PENDING.write_text(json.dumps(new_p, indent=1))
     if old.get('markets'):                              # the first run only builds the list; later runs report what changed
-        if new_p and set(new_p) != set(pending):         # say it once per new version, not every hour
+        if new_p and set(new_p) != set(pending) and watcher_covers():   # the upgrade watcher has said it (with its evidence)
+            print('new perps program version %s: alerted by tools/upgrade_watch.py, not again here' % ', '.join(x[:10] + '…' for x in new_p))
+        elif new_p and set(new_p) != set(pending):       # say it once per new version, not every hour
             tell('⚠️ Kivy · Aftermath upgraded its perps program — needs your OK\n\nNew version (official lineage, confirmed on chain): %s\n\n'
                  'Kivy does NOT trust it yet, so perps orders that use it are refused. After checking it (kivy-vet-package), run:\n'
                  'python3 /srv/kivy/tools/sync_perps_markets.py --approve\n'
@@ -178,6 +203,14 @@ def main():
                   'repo) changes with the next release: commit it, then release.py build / stage / test / promote.\n'
                   % ', '.join(x[:10] + '…' for x in approved) if APPROVE and approved else '') +
                  ('\nNothing to do — Kivy already accepts them.' if new_m or changed or gone else ''))
+    told = json.loads(UNNAMED.read_text()) if UNNAMED.exists() else []
+    fresh = [x for x in no_name or [] if x not in told]
+    if old.get('markets') and fresh:                    # once per market that newly has no name, not every hour
+        tell('🟡 Kivy · Perps market with no name\n\nAftermath lists %s, but Kivy\'s name table has no name for %s, so orders work only with '
+             'the ticker ("long %s $10") and the order card shows no words for it.\n\nWhat to do: add the name and its words to '
+             'site/kivy/marketnames.py (MARKET_NAMES, MARKET_DESC), commit, then release.' % (', '.join(fresh), 'them' if len(fresh) > 1 else 'it', fresh[0]))
+    if no_name is not None and no_name != told:
+        UNNAMED.write_text(json.dumps(no_name))
     if bad:
         tell('⚠️ Kivy · Perps market not confirmed on chain\n\nAftermath lists %s, but the chain does not show an Aftermath market there. '
              'Kivy refuses orders on it.\n\n%s\n\nWhat to do: nothing urgent; tell the operator if it is a market you want.'

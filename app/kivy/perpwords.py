@@ -10,6 +10,8 @@ Pure text work: no chain reads, no server state.
 - trade_extras / extras_say: a stop-loss, take-profit or "close it at $2" typed with the trade (C2: dropped silently).
 - order_tpsl / tpsl_words / attach_tpsl / with_tpsl: a stop-loss / take-profit price typed with ONE order goes on its order
   card and is placed in the same transaction (2026-11-15, perps FIXES.md Q1); a price on the wrong side is said, not placed.
+- order_extras: the same for an order that follows a money step (deposit then trade, kivy/ordersteps.py), one helper for both;
+  a trailing stop is said, never placed as a fixed stop-loss (2026-11-28).
 - split_orders: a second order in the trade part ("long and short btc", "long sui 3x and short btc 2x") (C8).
 - other_wallet: "from my other wallet", "on my ledger wallet": Kivy works with the connected wallet only (C8).
 - order_ask: the order as the trade reader takes it ("long SUI $50 3x") — one wording for every next step.
@@ -171,13 +173,23 @@ def tpsl_words(extras, side, mark=None):
 
 def order_tpsl(msg):
     """("long sui $10 3x", "stop loss at 0.8") for a message that opens ONE order and types a stop-loss / take-profit / close
-    PRICE with it; (msg, '') otherwise (no number, a trailing stop, two orders: the readers answer those as before)."""
+    PRICE with it; (msg, '') otherwise (no number, a trailing stop, two orders: the readers answer those as before). A money step
+    after the stop-loss is no part of it: (msg, '') too, so the order-and-a-step reader (kivy/ordersteps.py) keeps both (2026-11-27)."""
     if not _ORDER_HEAD.match(msg or '') or len(re.findall(r'(?i)\b(?:long|short)\b', msg)) != 1:
         return msg, ''
     order, extras = trade_extras(msg)
-    if not extras or re.search(r'(?i)\btrailing\b', extras) or not any(_tpsl_match(extras)):
+    if not extras or re.search(r'(?i)\btrailing\b', extras) or not any(_tpsl_match(extras)) or step_after(extras):
         return msg, ''
     return order, extras
+
+
+def step_after(extras):
+    """True when a money step follows the stop-loss / take-profit typed with an order ("…, stop loss at 0.8 and send 5 usdc to
+    bob.sui"): the extras end before it, and the step is the order-and-a-step reader's (kivy/ordersteps.py), never dropped. Asked
+    with that reader's own step test, so a remark ("…, stop loss at 0.5 and move it to breakeven later") stays with the stop-loss
+    and the order keeps it (review 2026-11-28: it lost the order)."""
+    from . import ordersteps as ORDERSTEPS           # here, not at the top: ordersteps imports this module
+    return ORDERSTEPS.step_in(extras or '')
 
 
 def tpsl_problem(sl, tp, side, ref, liq=0.0):
@@ -194,6 +206,30 @@ def tpsl_problem(sl, tp, side, ref, liq=0.0):
 
 def tpsl_off_text(bad, sym, side):
     return ' I left the stop-loss / take-profit off this order: %s. Once it has filled, say e.g. "stop loss at <price> on my %s %s".' % (bad, sym, side)
+
+
+_TRAIL_RE = re.compile(r'(?i)(?:a\s+|an\s+|the\s+|my\s+)?trailing(?:\s+stop(?:[\s-]*loss)?)?(?:\s+(?:of|at|@|=))?\s*\$?\d*(?:\.\d+)?\s*(?:%|percent\b|pct\b)?')
+
+
+def order_extras(extras, sym, side, mark=None):
+    """What goes with an order that follows a money step (deposit_then_trade, kivy/ordersteps.py): (the stop-loss / take-profit words
+    the order places in its own approval — "stop loss at 0.8" — or '', the sentence about the rest). One helper for both readers. A
+    trailing stop is never a fixed stop-loss (review 2026-11-28: "trailing stop 5%" became a stop-loss 5% below the price): it is
+    said, and a take-profit typed with it still goes with the order."""
+    if not extras:
+        return '', ''
+    if re.search(r'(?i)\btrailing\b', extras):
+        rest = re.sub(r'(?i)^\W*(?:and|with|then|plus)\b', '', _TRAIL_RE.sub(' ', extras)).strip(' ,&+')
+        words, say = order_extras(rest, sym, side, mark) if any(_tpsl_match(rest)) else ('', '')
+        return words, say + (' Trailing stops aren\'t offered — once the order has filled, set a stop-loss on the open position instead, e.g. '
+                             '"stop loss at <price> on my %s %s".' % (sym, side))
+    words = tpsl_words(extras, side, mark)
+    bad = tpsl_problem(*tpsl_numbers(extras, side, mark), side, mark) if words and mark else ''
+    if bad:                                          # wrong side of the price: said now, never carried to the order
+        return '', tpsl_off_text(bad, sym, side)
+    if words:                                        # the order places it in its own approval (2026-11-15)
+        return words, ''
+    return '', extras_say(extras, sym, side, mark)[0]
 
 
 def attach_tpsl(w, extras):
@@ -329,6 +365,26 @@ def split_places(msg, is_market):
     return 'take %s %s from my wallet, lend half on %s and deposit the rest into perps' % (m.group(1), m.group(2), lends[0])
 
 
+# "from perps, withdraw 5 usdc and send it to bob.sui": the comma made the place a step of its own, so the withdrawal was read from
+# lending ("isn't in the plan: the perps account", "You have no USDC lent") or went to the AI (2026-11-27, gap 3e). Said first like
+# that, the place goes back into its step, as typed, before the step's "to / on / into" or at its end.
+_FIRST_PLACE = re.compile(r'(?i)^\s*((?:from|out\s+of|off)\s+%s)\s*[,:;]\s*(?=(?:please\s+)?(?:withdraw|take|pull|remove|move|shift|send|transfer|pay|give'
+                          r'|lend|supply|park|put|cash\s+out|free\s+up|get)\b)' % _PLACE)
+
+
+def place_first(t):
+    """"from perps, withdraw 5 usdc and send it to bob.sui" -> "withdraw 5 usdc from perps and send it to bob.sui". Anything else unchanged."""
+    m = _FIRST_PLACE.match(t or '')
+    if not m:
+        return t
+    rest = t[m.end():]
+    end = re.search(r'\s*(?:[,;]|\.(?=\s|$)|\band\b|\bthen\b)', rest)   # the first step ends here (a sentence dot, never the dot of a name)
+    end = end.start() if end else re.search(r'(?:[\s,]+(?:please|pls|plz|thanks|thank\s+you|thx|ty))*[\s.!?]*$', rest, re.I).start()   # (before a closing "please")
+    at = re.search(r'\s(?:to|into|onto|on|in)\s', rest[:end])               # its destination, when it says one
+    at = at.start() if at else end
+    return rest[:at] + ' ' + m.group(1) + rest[at:]
+
+
 # ── replies for a deposit followed by a trade (deposit_then_trade in server.py) ──
 _SAY_EG = 'withdraw 10 USDC from NAVI, deposit to perps and long SUI 3x'
 _TRADE_TAIL_RE = re.compile(r'(?i)^(?P<head>.+?)\s*(?:,\s*(?:and\s+)?(?:then\s+)?|\band\s+then\s+|\bthen\s+|\band\s+)(?:i\s+want\s+to\s+|to\s+)?'
@@ -346,19 +402,26 @@ def trade_tail_reply():
                     '"swap 5 SUI to USDC, deposit into perps and long SUI 3x". The deposit is one approval, then the order comes up for its own.'}
 
 
-def orders_reply(head, orders):
-    """Two orders after one deposit: one order at a time — each option is the whole request with one of them (C8)."""
-    return {'text': 'One order at a time — the deposit, then ONE order. Which order should follow the deposit? (Ask for the other once it has filled.)',
-            'widget': {'type': 'choose', 'options': [{'label': 'Then %s' % o, 'sub': 'deposit first, then this order', 'ask': '%s and %s' % (head, o)}
-                                                     for o in orders[:4]]}}
+def orders_reply(head, orders, step='deposit', keep=None):
+    """Two orders after one deposit: one order at a time — each option is the whole request with one of them (C8). Also for two orders
+    around another money step (kivy/ordersteps.py): step names it (None: the orders come first), keep(order) is that whole request."""
+    keep = keep or (lambda o: '%s and %s' % (head, o))
+    lead = ('One order at a time — the %s, then ONE order. Which order should follow the %s?' % (step, step)) if step else 'One order at a time — which order first?'
+    return {'text': lead + ' (Ask for the other once it has filled.)',
+            'widget': {'type': 'choose', 'options': [{'label': ('Then %s' % o) if step else o, 'sub': ('%s first, then this order' % step) if step else 'this order first',
+                                                      'ask': keep(o)} for o in orders[:4]]}}
 
 
-def no_market_reply(head, side, word, markets=('BTC', 'ETH', 'SOL', 'SUI')):
-    """No market Kivy can trade in the trade part: name the word that isn't one, or ask which — each option keeps the request (C9)."""
+def no_market_reply(head, side, word, markets=('BTC', 'ETH', 'SOL', 'SUI'), near=None):
+    """No market Kivy can trade in the trade part: name the word that isn't one, or ask which — each option keeps the request (C9).
+    near: (symbol, the order with it, how to say it) for a mistyped name ("dogecoins"): asked first, "Did you mean DOGE (Dogecoin)?"
+    (2026-11-26)."""
     lead = ('%s isn\'t one of the perps markets I can trade. ' % word.upper()) if word else ''
+    lead += ('Did you mean %s? ' % near[2]) if near else ''
+    first = [{'label': '%s %s' % (side.title(), near[0]), 'sub': 'after the deposit', 'ask': '%s and %s' % (head, near[1])}] if near else []
     return {'text': lead + 'Which market should the %s be on? Pick one — the deposit comes first, then the order for its own approval.' % side,
-            'widget': {'type': 'choose', 'options': [{'label': '%s %s' % (side.title(), x), 'sub': 'after the deposit', 'ask': '%s and %s %s' % (head, side, x)}
-                                                     for x in markets] + [{'label': 'All markets', 'sub': 'search the perps markets', 'ask': 'market'}]}}
+            'widget': {'type': 'choose', 'options': first + [{'label': '%s %s' % (side.title(), x), 'sub': 'after the deposit', 'ask': '%s and %s %s' % (head, side, x)}
+                                                             for x in markets if not near or x != near[0]] + [{'label': 'All markets', 'sub': 'search the perps markets', 'ask': 'market'}]}}
 
 
 def lev_reply(sym, lev, mx):
@@ -430,6 +493,29 @@ def unknown_place(clause, is_coin):
     if w.lower() in _PLACE_FILLER or is_coin(w) or re.match(r'(?i)^0x', w):
         return None
     return w
+
+
+# other protocols and exchanges people name as where their money is ("withdraw usdc from bluefin then lend it on suilend" offered the
+# LENDING markets to start from, 2026-11-25). "… account / wallet" too, unless it is a connected wallet's name ("from my scallop account"
+# used a lending position: review 2, 2026-11-28)
+_NOT_KIVY = re.compile(r'(?i)\b(?:from|out\s+of|off)\s+(?:my\s+|the\s+)?(scallop|aave|bluefin|cetus|kai|alphafi|alphalend|bucket|haedal|turbos|momentum|typus|kriya|flowx|springsui|deepbook|'
+                       r'binance|coinbase|kucoin|bybit|okx|kraken|bitkub|gate(?:\.io)?|mexc|bitget|hyperliquid|steamm|volo)\b')
+
+
+def unknown_source(text, names=()):
+    """The place a withdrawal names that Kivy has no way into, as a sentence; None = none named, or it is a connected wallet's name (OKX Wallet)
+    — but "my okx exchange account" is the exchange even with OKX Wallet connected (review 3, 2026-11-28)."""
+    m = _NOT_KIVY.search(text or '')
+    if m and m.group(1).lower() in {str(n).lower() for n in names} and not re.match(r'(?i)\s+(?:exchanges?|cex)\b', text[m.end():]):
+        return None
+    return ('Kivy can\'t withdraw from %s — it reaches your wallet, Suilend, NAVI and your Aftermath perps account. Withdraw it there first, '
+            'then say e.g. "lend 5 USDC on NAVI".' % m.group(1).title()) if m else None
+
+
+def unknown_from_text(word):
+    """A source Kivy doesn't know ("from my exchange", "from main account"): said, never a lending position in its place."""
+    return ('I don\'t know "%s" as a place to withdraw from, so I won\'t guess. Kivy withdraws from Suilend, NAVI and your Aftermath perps account — '
+            'say which, e.g. "withdraw 5 USDC from NAVI". Coins already in your wallet need no withdrawal.' % word)
 
 
 def unknown_place_text(word):

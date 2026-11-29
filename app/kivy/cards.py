@@ -10,6 +10,7 @@ import math
 import re
 from . import amounts as AM
 from .config import K, SPOT_IN, cap_usd, disp, disp_text
+from .policy import payee_refusal, short_system
 
 
 WORD_AMOUNTS = {'all': 1.0, 'max': 1.0, 'everything': 1.0, 'entire': 1.0, 'half': 0.5, 'a quarter': 0.25, 'quarter': 0.25, 'a third': 1 / 3, 'third': 1 / 3}
@@ -96,8 +97,12 @@ def plan(kind, amt, a, b=None, holdings=None, recipient=None, protocol=None, len
     to_addr = None
     if kind == 'send':
         to_addr = resolve_recipient(recipient)
+        if not to_addr and short_system(recipient):    # "0x6": what that address is, as send_reply says it — asking for 64 characters
+            return {'text': payee_refusal(recipient)}  # taught people to pad 0x0 (review 2026-11-26: the AI's plan_send and check-send)
         if not to_addr:
             return {'text': "I couldn't read that recipient. Give a full 0x… address (64 characters) or a .sui name."}
+        if payee_refusal(to_addr, recipient):          # an address no one can own (2026-11-26): refused, never a card — the AI's
+            return {'text': payee_refusal(to_addr, recipient)}   # plan_send and /api/tx/check-send come here too
         if sender and to_addr.lower() == sender.lower():   # never a card that sends to the sending account itself (2026-10-21)
             accts = [x for x in xw_accounts(sender) if x['a'].lower() != sender.lower()]
             return {'text': 'That address is this account (%s…%s) — sending there moves nothing.%s' % (sender[:6], sender[-4:],
@@ -234,6 +239,8 @@ def send_multi_parse(msg, rcpts, address):
         to = resolve_recipient(who)
         if not to:
             return {'text': 'I couldn\'t find %s. Give a full 0x… address or a .sui name that exists.' % who}
+        if payee_refusal(to, who):                   # an address no one can own (2026-11-26): the whole send is refused
+            return {'text': payee_refusal(to, who)}
         if to.lower() == address.lower():
             return {'text': 'One of those is your own wallet (%s…%s) — sending there moves nothing. Remove it and ask again.' % (address[:6], address[-4:])}
         a = float(amt)

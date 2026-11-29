@@ -157,10 +157,16 @@ _PRICE_RE = _NOT_AMOUNT_RE[5]
 def _mask(text, prices=True, accts=True):
     t = str(text or '')
     ref, acct = _words()[:2]
-    for rx in [ref, acct] + _NOT_AMOUNT_RE:           # reference and account numbers first, then the list above
+    # account numbers first, on the text as typed: blanking "#2000" first left "account      5 usdc", and the account pattern then
+    # took the 5 too, so the amount came back as 2,000 (2026-11-26); then reference numbers, then the list above. A number with a "%"
+    # is a share, never an account number ("withdraw from my perps account 50% …" withdrew all of it)
+    for rx in [acct, ref] + _NOT_AMOUNT_RE:
         if (prices or rx is not _PRICE_RE) and (accts or rx is not acct):
-            t = rx.sub(lambda m: ' ' * len(m.group(0)), t)
+            t = rx.sub(lambda m: m.group(0) if rx is acct and re.match(r'\s*%', m.string[m.end():]) else ' ' * len(m.group(0)), t)
     return t
+
+
+_SAID_AMT = re.compile(r'\b(?:all|everything|half|it)\b', re.I)   # an amount said in words
 
 
 def first(text):
@@ -168,9 +174,12 @@ def first(text):
     ("5% apy"), counts ("3 days"), leverage, dates, times, names, reference and account numbers are passed over when another
     number stands in the clause ("for 3 days lend 5 on navi" is 5, it was 3). They only decide BETWEEN numbers: the one
     number of a clause is still read as before ("swap 5 wallet SUI", "from my wallet 20 usdc"), so no amount is ever lost to
-    "all of it". Price words stay readable ("send over 5 usdc" is 5); a clause that names two amounts is asked about before
-    (clause_conflict). A float, or None."""
-    m = PLAIN.search(_mask(text, prices=False)) or PLAIN.search(re.sub(r'0x[0-9a-fA-F]+', ' ', str(text or '')))
+    "all of it" — unless the clause says its amount in words (all, everything, half, it): then that number is a reference or an
+    account, never the amount ("withdraw all from perps account #2000", "send it to bob.sui for invoice #12" sent 12; 2026-11-26).
+    Price words stay readable ("send over 5 usdc" is 5); a clause that names two amounts is asked about before (clause_conflict).
+    A float, or None."""
+    t = _mask(text, prices=False)
+    m = PLAIN.search(t) or (None if _SAID_AMT.search(t) else PLAIN.search(re.sub(r'0x[0-9a-fA-F]+', ' ', str(text or ''))))
     return float(m.group(1)) if m else None
 
 

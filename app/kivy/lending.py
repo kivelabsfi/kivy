@@ -13,6 +13,7 @@ import time
 from pathlib import Path
 from . import amounts as AM
 from .config import K, SPOT_IN, cap_usd, disp, ui_cap
+from . import paused as PAUSED
 from .upstream import _DIRTY, lend_cli
 
 widget_reply = None        # server.py's (Section 7): set by server.py once it is defined (a module never imports server.py)
@@ -163,14 +164,21 @@ def lend_rates_all():
     """Yield of every Kivy coin on Suilend (3 markets) and NAVI (+ its USDC vaults). Read-only; cached 5 min."""
     t, v = _LEND.get('rates_all') or (0, None)
     if v and time.time() - t < 300:
-        return v
+        return _open_rows(v)
     v = [r for r in (lend_cli('rates-all').get('rates') or []) if (r.get('market') in PROTOS or r.get('vault')) and r.get('asset')]
     icons = Path(__file__).resolve().parent.parent / 'static' / 'icons'
     for r in v:                                          # LSTs (vSUI, haSUI, sSUI): the icon Kivy keeps locally
         tok = r.get('token')
         r['icon'] = next(('/icons/%s.%s' % (tok, e) for e in ('png', 'svg') if tok and re.match(r'^[A-Za-z]{2,12}$', tok) and (icons / ('%s.%s' % (tok, e))).exists()), None)
     _LEND['rates_all'] = (time.time(), v)
-    return v
+    return _open_rows(v)
+
+
+def _open_rows(rows):
+    """The rows with today's pauses on them: paused by its own protocol (or it is updating its contracts: tagged so) = shown as paused,
+    never offered (like Volo's rates)."""
+    off = PAUSED.paused()
+    return [dict(r, paused=True, rate_only=True, **PAUSED.tag(r.get('market'))) if off.get(r.get('market')) else r for r in rows] if off else rows
 
 
 # Every coin each market lists can be lent, not just USDC (2026-10-20). PROTOS stays the USDC list;
@@ -204,8 +212,8 @@ def lend_token(word):
     return {'USDSUI': 'USDsui'}.get(hit, hit) if hit else None
 
 
-def lend_rows_for(coin):
-    """Rate rows for one coin, best first. A Kivy coin's own rows (SUI, not vSUI), or one version's rows."""
+def lend_rows_for(coin, paused_too=False):
+    """Rate rows for one coin, best first (paused_too: also markets their protocol paused — for what is already lent there). A Kivy coin's own rows (SUI, not vSUI), or one version's rows."""
     rows = lend_rates_all()
     if coin in K()['assets']:
         out = [r for r in rows if r['asset'] == coin and not r.get('token')]
@@ -213,7 +221,7 @@ def lend_rows_for(coin):
         out = [r for r in rows if str(r.get('token') or '').lower() == coin.lower()]
         exact = {r['market'] for r in out if r.get('token') == coin}
         out = [r for r in out if r.get('token') == coin or r['market'] not in exact]
-    return sorted((r for r in out if not r.get('rate_only')), key=lambda r: -float(r['total_apr']))   # Volo: rates only
+    return sorted((r for r in out if not r.get('rate_only') or (paused_too and r.get('paused'))), key=lambda r: -float(r['total_apr']))   # Volo: rates only
 
 
 def lend_pick(rows, where, coin):
@@ -299,10 +307,13 @@ def lend_card(coin, where=None, address=None, amt=None, src=None):
     into it and lend, in one transaction (2026-10-20)."""
     rows = lend_rows_for(coin)
     if not rows:
+        off = lend_rows_for(coin, True)
+        if off:
+            return {'text': PAUSED.only_market(coin, off[0]['market'])}
         return {'text': "%s isn't listed on Suilend or NAVI right now." % coin}
     r = lend_pick(rows, where, coin)
     if not r:
-        return {'text': '%s is not lendable on %s. It is on: %s.' % (coin, where, ', '.join(LEND_MKTS.get(x['market'], x['name']) for x in rows))}
+        return {'text': PAUSED.where_else(coin, PAUSED.key_of(where, coin), where, ', '.join(LEND_MKTS.get(x['market'], x['name']) for x in rows), 'is not lendable on')}
     if not address:
         return {'text': K()['no_wallet']}
     key, name, apr = r['market'], LEND_MKTS.get(r['market'], r['name']), round(float(r['total_apr']), 2)
@@ -381,7 +392,7 @@ def other_lent(addr, fresh=False):
             p = token_prices([x['type']]).get(x['type']) or coin_px(tok) or 0
             if float(x['amount']) * p < 0.01:
                 continue
-            apr = next((float(r['total_apr']) for r in lend_rows_for(tok) if r['market'] == x['market']), 0)
+            apr = next((float(r['total_apr']) for r in lend_rows_for(tok, True) if r['market'] == x['market']), 0)
             out.append({'id': x['market'], 'name': LEND_MKTS[x['market']], 'coin': tok, 'type': x.get('type'), 'px': p, 'total': round(apr, 2), 'icon': coin_icon(tok),
                         'lent': round(float(x['amount']), 9), 'ask': 'withdraw %s from %s' % (tok, LEND_MKTS[x['market']])})
     except Exception:
@@ -453,8 +464,8 @@ def move_card(mv, address):
         if not rows:                                  # the only market for it is where it already is
             return {'text': '%s can only be lent on %s, where it already is. To move it, swap it into another coin, e.g. "move my %s from %s to navi as USDC".'
                             % (disp(to), row['name'], disp(coin), mv['src'])}
-        return {'text': '%s is not lendable on %s. It is on: %s.' % (disp(to), mv['where'] or 'that market',
-                ', '.join(LEND_MKTS.get(r['market'], r['name']) for r in rows))}
+        return {'text': PAUSED.where_else(disp(to), PAUSED.key_of(w, to), mv['where'] or 'that market',
+                ', '.join(LEND_MKTS.get(r['market'], r['name']) for r in rows), 'is not lendable on')}
     tgt = pick['market']
     card = withdraw_card(row, to if to != coin else None)
     wd = card['widget']
@@ -515,8 +526,8 @@ def wd_preset(card, msg):
 # The withdraw slider for one lent row (optionally 'then swap to X'); the card posts to /api/tx/lend or /api/tx/withdrawswap.
 def withdraw_card(row, to=None):
     to = to if to in to_opts(row['coin']) else row['coin']
-    return {'text': 'Slide to choose how much %s to withdraw from %s%s.' % (disp(row['coin']), row['name'],
-                                                                           (', then swap it to %s — one approval' % disp(to)) if to != row['coin'] else ''),
+    return {'text': PAUSED.withdraw_note(row['id']) + 'Slide to choose how much %s to withdraw from %s%s.' % (   # (its protocol updating)
+                disp(row['coin']), row['name'], (', then swap it to %s — one approval' % disp(to)) if to != row['coin'] else ''),
             'widget': {'type': 'withdraw', 'coin': row['coin'], 'protocol': row['id'], 'name': row['name'], 'apr': row['total'],
                        'px': row['px'], 'balance': row['lent'], 'max': row['lent'], 'to': to, 'to_opts': to_opts(row['coin']), 'fee_pct': rev_fee_pct()}}
 
@@ -541,8 +552,8 @@ def lend_positions(addr, fresh=False):
 # The USDC market paying the most right now (NAVI if rates can't be read).
 def best_proto():
     try:
-        r = lend_rates()
-        return max(PROTOS, key=lambda p: float((r.get(p) or {}).get('total_apr') or 0))
+        r, off = lend_rates(), PAUSED.paused()
+        return max([p for p in PROTOS if not off.get(p)] or PROTOS, key=lambda p: float((r.get(p) or {}).get('total_apr') or 0))
     except Exception:
         return 'navi'
 

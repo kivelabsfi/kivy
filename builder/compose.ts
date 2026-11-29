@@ -12,7 +12,7 @@ import { grpc } from './chain.ts';
 import { normType } from './txfacts.ts';
 import { mergeKinds } from './merge.ts';
 import { byKey, type Coin, coinArg, lastSplit, PKGS_LIVE, revenueFee, routerCtx, setPerps, simulate, slipFor, takeLendFee, toUnits, unitsText, USDC } from './core.ts';
-import { chainPerpsTable, execErr, failWrap, routeError } from './guard.ts';
+import { chainPerpsTable, execErr, failWrap, isTyped, routeError } from './guard.ts';
 import { build, coinOf, depositCoin } from './lending.ts';
 import { checkAppended, floorOut, minAfter, routeOut, routeQuote, routeTrade } from './routers.ts';
 import { af, idleMarketKinds, needAccount, withPick } from './perps.ts';
@@ -100,7 +100,7 @@ export async function buildWithdrawSwap(addr: string, key: string, sym: string, 
   let size = 0;
   try { size = await simulate(t2); }
   catch (e: any) {
-    if (/unwrap_spot_price|price/i.test(String(e?.message)) && byKey(key).protocol === 'suilend')
+    if (!isTyped(e) && /unwrap_spot_price|price/i.test(String(e?.message)) && byKey(key).protocol === 'suilend')
       throw new Error(`Your ${byKey(key).name} account also holds coins whose price isn't fresh on chain right now — try again in a minute.`);
     throw failWrap('This withdraw-and-swap would fail right now: ', e);
   }
@@ -211,7 +211,7 @@ async function composeSteps(addr: string, spec: any) {
     if (at < 0) throw new Error('Aftermath did not return a withdrawal');
     const C = await coinOf('', 'USDC');
     h = { tx, coin: { $kind: 'Result', Result: at } as any, C, est: base };
-    plan.push({ op: 'perps_out', coin: 'USDC', amount });
+    plan.push({ op: 'perps_out', coin: 'USDC', amount, account: String(acct.id) });   // the account used: its Activity label names it (2026-11-27)
   } else if (src.op === 'dust') {                                       // the dust sweep starts the chain (2026-10-25: "swap all my dust as USDC then deposit into suilend")
     const d: any = await buildDust(addr, String(src.coin), src.items ?? [], true);
     if (!d.hand) throw new Error('None of your dust can be swapped right now');
@@ -293,6 +293,7 @@ async function composeSteps(addr: string, spec: any) {
     }
     if (perpLeg) {                                                         // "swap 60% to USDC, deposit that into perps, keep the rest" (2026-11-08)
       const acct: any = await needAccount(addr, true);                       // wallet money goes in: the deposit rule (BLD-V1)
+      for (const p of plan) if (p.op === 'perps') p.account = String(acct.id);   // the account used: its Activity label names it (2026-11-27)
       const k2 = await tx.build({ client: grpc as any, onlyTransactionKind: true });
       const arg = perpLeg.coin?.NestedResult ? { NestedResult: perpLeg.coin.NestedResult } : perpLeg.coin?.Result != null ? { Result: perpLeg.coin.Result } : perpLeg.coin;
       const r = await af('account/transactions/deposit-collateral', { walletAddress: addr, accountId: acct.accountId, accountCapId: acct.capId,
@@ -305,7 +306,7 @@ async function composeSteps(addr: string, spec: any) {
     setPerps(tx, chainPerpsTable(src.op === 'perps_out', !!perpLeg));
     try { size = await simulate(tx); }
     catch (e: any) {
-      if (/unwrap_spot_price|price/i.test(String(e?.message)) && src.op === 'withdraw' && byKey(src.market).protocol === 'suilend')
+      if (!isTyped(e) && /unwrap_spot_price|price/i.test(String(e?.message)) && src.op === 'withdraw' && byKey(src.market).protocol === 'suilend')
         throw new Error(`Your ${byKey(src.market).name} account also holds coins whose price isn't fresh on chain right now — try again in a minute.`);
       console.error('compose simulate failed:', String(e?.message ?? e).slice(0, 1500));   // the full abort, for whoever debugs it (2026-10-26)
     throw failWrap('This chain would fail right now: ', e);
@@ -371,14 +372,14 @@ async function composeSteps(addr: string, spec: any) {
       collateralCoinType: USDC, txKind: Buffer.from(kind).toString('base64'), depositCoinArg: { NestedResult: [at, 0] } });
     checkAppended(kind, Buffer.from(String(r.txKind), 'base64'), 'Aftermath perps', addr, ['perps'], [{ NestedResult: [at, 0] }]);   // 2026-11-13
     h.tx = Transaction.fromKind(r.txKind); h.tx.setSender(addr);
-    plan.push({ op: 'perps', coin: 'USDC', amount: Number(amt) / 1e6, rest: true });
+    plan.push({ op: 'perps', coin: 'USDC', amount: Number(amt) / 1e6, rest: true, account: String(acct.id) });   // its Activity label names it (2026-11-27)
   } else if (restSink && fixed.indexOf(restSink) < 0) await sinkTo(restSink, h.coin, null);   // the rest: the coin itself
   else h.tx.transferObjects([h.coin], addr);                                          // nothing takes the rest: it stays yours
   let size = 0;
   setPerps(h.tx, chainPerpsTable(src.op === 'perps_out', !!perp));   // as above: the chain's perps steps, and no other (2026-11-15)
   try { size = await simulate(h.tx); }
   catch (e: any) {
-    if (/unwrap_spot_price|price/i.test(String(e?.message)) && src.op === 'withdraw' && byKey(src.market).protocol === 'suilend')
+    if (!isTyped(e) && /unwrap_spot_price|price/i.test(String(e?.message)) && src.op === 'withdraw' && byKey(src.market).protocol === 'suilend')
       throw new Error(`Your ${byKey(src.market).name} account also holds coins whose price isn't fresh on chain right now — try again in a minute.`);
     console.error('compose simulate failed:', String(e?.message ?? e).slice(0, 1500));   // the full abort, for whoever debugs it (2026-10-26)
     throw failWrap('This chain would fail right now: ', e);
@@ -543,7 +544,7 @@ export async function buildSendMany(addr: string, lines: any[]) {
   let size = 0;
   try { size = await simulate(tx); }
   catch (e: any) {
-    if (/unwrap_spot_price|price/i.test(String(e?.message)) && [...groups.keys()].some((g) => byKey(g.split('|')[0]).protocol === 'suilend'))
+    if (!isTyped(e) && /unwrap_spot_price|price/i.test(String(e?.message)) && [...groups.keys()].some((g) => byKey(g.split('|')[0]).protocol === 'suilend'))
       throw new Error("A Suilend account here holds coins whose price isn't fresh on chain right now — try again in a minute.");
     throw failWrap('This send would fail right now: ', e);
   }

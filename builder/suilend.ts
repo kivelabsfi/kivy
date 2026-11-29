@@ -11,7 +11,7 @@ import { Side, SuilendClient, formatRewards, getFilteredRewards, getTotalAprPerc
 import { getPublishedAt } from '@suilend/sdk/_generated/_framework/env';
 import { grpc } from './chain.ts';
 import { normType } from './txfacts.ts';
-import { type Coin, coinBalance, DEC, type LendStep, type Market, MARKETS, readCtx, type Reward, shared, takeLendFee, USDC, VARIANT_OF, webIcon } from './core.ts';
+import { type Coin, coinBalance, DEC, HALT, type LendStep, type Market, MARKETS, readCtx, type Reward, shared, takeLendFee, USDC, VARIANT_OF, webIcon } from './core.ts';
 import { type Warm, warmAhead, warmGet } from './warm.ts';
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════════════════
@@ -22,6 +22,8 @@ export const U64_MAX = 18446744073709551615n;
 // the Suilend package to call: whatever the SDK resolved at initialize (v25 0x5967… was hard-coded here; Suilend's markets
 // moved to version 8 in 2026-11 and only the newest package accepts them)
 export const slPkg = () => getPublishedAt('suilend');
+// a failed test run in that package is Suilend's, listed or not: its words only (core.ts haltProto — Suilend publishing its next version)
+HALT.suilendPkg = () => slPkg();
 const CTOKEN_ORIGIN = '0xf95b06141ed4a174f239417323bde3f209b972f5930d8521ea38a52aff3a6ddf';
 
 export const ctokenType = (m: Market, t = USDC) => `${CTOKEN_ORIGIN}::reserve::CToken<${m.type}, ${t}>`;
@@ -41,9 +43,26 @@ const _sl = new Map<string, Warm<SlMarket>>();
 export function suilend(m: Market) { return warmGet(_sl, m.key, () => loadSuilend(m)); }
 // the keep-warm tick (builder.ts): reload this market in the background shortly before its copy expires
 export function suilendAhead(m: Market) { warmAhead(_sl, m.key, () => loadSuilend(m)); }
+// Suilend's update as its SDK sees it at start (2026-11-27): the SDK holds one package per market version, so once Suilend has moved
+// its markets to a version this SDK has none for, every Suilend read and build throws "No suilend package is known for lending market
+// version N (MAIN 0x…)" — the SDK's words and a 64-character id reached the card and the chat. Suilend has updated and Kivy has not
+// taken the new code yet: the failure the server words as "Suilend has just updated its contracts …" ({upgrade, stage: 'checking'},
+// kivy/paused.py; never remembered for Suilend). While Suilend moves its markets one by one, a market on another version than MAIN
+// throws "lending market 0x… is at version 8, but MAIN 0x… is at version 9 …": Suilend is mid-update, and no test run was made —
+// {upgrade, stage: 'updating', seen: 'start'}, said without "refused this test run" (review 2026-11-27). Any other error is passed on
+// unchanged. (exported for tests/test_upgradewarn_20261127.mts)
+const NO_PACKAGE_RE = /^No (?:suilend|strategy_wrapper)(?: or strategy_wrapper)? package is known for lending market version \d+/;
+const MOVING_RE = /^lending market 0x[0-9a-fA-F]+ is at version \d+, but MAIN 0x[0-9a-fA-F]+ is at version \d+/;
+export function sdkUpgrade(e: any): any {
+  if (e == null || typeof e !== 'object') return e;
+  const m = String(e.message ?? '');
+  if (NO_PACKAGE_RE.test(m)) return Object.assign(e, { upgrade: 'suilend', stage: 'checking' });
+  if (MOVING_RE.test(m)) return Object.assign(e, { upgrade: 'suilend', stage: 'updating', seen: 'start' });
+  return e;
+}
 function loadSuilend(m: Market): Promise<SlMarket> {
   return (async () => {
-    const sl = await SuilendClient.initialize(m.id!, m.type!, grpc as any);
+    const sl = await SuilendClient.initialize(m.id!, m.type!, grpc as any).catch((e: any) => { throw sdkUpgrade(e); });
     const init: any = await initializeSuilend(grpc as any, sl, undefined, undefined,
       { pythConnection: NO_HERMES, tolerateMissingPriceFeeds: true } as any);
     let rewards: any[] = [], rm: any = null;

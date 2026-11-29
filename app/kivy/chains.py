@@ -9,10 +9,13 @@ and tests that use them through server.py (S.name, kivy.seam) are unchanged."""
 import difflib
 import re
 from . import perpacct as PERPACCT
+from . import paused as PAUSED
 from . import amounts as AM
 from . import perpwords as PERPWORDS
 from .config import K, cap_usd, disp
 from .intentwords import COIN_NAMES, INTENT_FORMS, INTENT_STOP, QUESTION_RE, VERB_OF
+from .patterns import in_span, name_spans
+from .policy import payee_refusal, payees_refusal
 
 widget_reply = None        # server.py's (Section 7): set by server.py once it is defined (a module never imports server.py)
 
@@ -38,16 +41,23 @@ MKT_PHRASES = [('navi-sui-yield', r'navi\s+sui\s+high\s*yield|sui\s+high\s*yield
                ('fam:suilend', r'suilend'), ('fam:navi', r'navi')]
 
 
-def chain_market(text, coin=None):
-    """('key', None) for a named market, ('fam:navi', ..) for a protocol, ('best', ..) for 'best/somewhere good', else (None, text_wo)."""
+def _mkt_hit(text):
+    """The first market named in text, the most specific pattern on a tie: (key, its match) or (None, None). chain_market and the
+    start choice's buttons (start_choice) read the same words."""
     t = text.lower()
     hits = []
     for i, (key, pat) in enumerate(MKT_PHRASES):
         m = re.search(r'\b(?:%s)\b' % pat, t)
         if m:
             hits.append((m.start(), i, key, m))
-    if hits:
-        _, _, key, m = min(hits)                     # the first market named; the most specific pattern on a tie
+    return min(hits)[2:] if hits else (None, None)
+
+
+def chain_market(text, coin=None):
+    """('key', None) for a named market, ('fam:navi', ..) for a protocol, ('best', ..) for 'best/somewhere good', else (None, text_wo)."""
+    t = text.lower()
+    key, m = _mkt_hit(text)
+    if key:
         if coin == 'SUI' and key in ('navi-highyield', 'navi-prime'):
             key = {'navi-highyield': 'navi-sui-yield', 'navi-prime': 'navi-sui-prime'}[key]
         return key, text[:m.start()] + ' ' + text[m.end():]
@@ -62,6 +72,8 @@ def fam_pick(rows, fam):
     """A bare protocol as a LENDING TARGET ("…lend it on navi"): its main market ('navi' = NAVI, 'suilend' = Suilend Main Market)
     when that lists the coin, else its best market that does — the same market the one-step lend card opens (review P-13,
     2026-10-29: chains took the best one, Prime / Ember, so one word meant two markets). rows = lend_rows_for(coin), best first."""
+    if PAUSED.paused().get(fam):                     # its main market is paused: said, never swapped for one of its vaults
+        return None
     rows = [r for r in rows if r['market'].split('-')[0] == fam]
     return next((r for r in rows if r['market'] == fam), rows[0] if rows else None)
 
@@ -164,6 +176,106 @@ def chain_sends(c):
 
 INPROTO_RE = re.compile(r'\b(?:change|swap|convert|switch|turn|rotate|flip|exchange)\b', re.I)
 MKT_EXACT = {'navi': 'navi main', 'suilend': 'suilend main'}
+# the "to" before a destination ("move my margin to navi", "move the perps usdc i have to navi"), never a "to" before a money verb, whoever
+# says it: "i want to / i'd love to / help me to / we have to / it's time to withdraw … from X" was cut there, so "from X" was never read and
+# a lending position was used (reviews 2026-11-27 and 3, 2026-11-28). "i was trying to withdraw …" is the read guard's (G_PAST), first.
+_DEST_TO = r'\b(?:to|into|over\s+to)\b(?!\s+(?:withdraw|take|pull|move|shift|send|transfer|lend|deposit|put|swap|convert|get|cash|redeem|remove)\b)'
+
+
+# a source said other ways (reviews 2 and 3, 2026-11-28): "the usdc i withdrew / received", "earlier today i withdrew my usdc from suilend,
+# …" is in the wallet already, whatever market it names (_held); "… except 10", "… but keep 10%", "…, leave 25 there", "keep 10 in perps"
+# is what stays where the money is, never the amount and never a step (_kept); a place Kivy doesn't know ("from my exchange", "from af"
+# where perpslend.af left it as typed: a report, profit, a name) is said, never a lending position in its place
+_HELD = re.compile(r"\b(?:i|we|you)(?:'ve|'d|\s+have|\s+had)?\s+(?:(?:just|already|also|then|recently|finally|actually|previously|earlier|\w+ly)\s+){0,2}"
+                   r"(?:withdrew|withdrawn|took\s+out|pulled(?:\s+out)?|received|got(?:\s+back)?)\b"   # ("i finally withdrew …": review 3)
+                   r"|\b(?:withdrew|withdrawn)\b|\b(?:is|are|was|were|been|'s)\s+(?:already\s+|just\s+|all\s+|now\s+)?(?:taken|pulled)\s+out\b", re.I)
+# (the start step's own verb in the past: "already withdrew from perps, lend …", "my margin is withdrawn, …", "5 usdc withdrawn, lend it …";
+#  a step that opens with "withdrew …" is the order, said back by the typo fixer: fix_chain_typos)
+_NOW_V = re.compile(r'\b(?:withdraw|take|pull|move|shift|redeem|remove|get|cash|unlend|use|grab)\b', re.I)
+_KEEP_N = re.compile(r"\b(?:but\s+(?:keep|leave)|except(?:\s+for)?|excluding|leaving|keeping|minus|apart\s+from|other\s+than|(?:all|everything)\s+but)\s+"
+                     r"(?:only\s+|just\s+|about\s+)?\$?(\d+(?:\.\d+)?)(?!\d|\.\d)\s*(%|percent\b)?(?!\s*(?:positions?|orders?|trades?|accounts?|longs?|shorts?|open|x)\b)"
+                     r"\s*([a-z]+)?", re.I)
+_STAY = re.compile(r"^\s*(?:(?:and|but|then|just|please|pls)\s+)*(?:leave|keep|leaving|keeping)\s+(?:only\s+|just\s+|about\s+)?\$?(\d+(?:\.\d+)?)(?!\d|\.\d)\s*(%|percent\b)?"
+                   r"\s*(?:([a-z]+)\s+)??(?:there|lent|deposited|in\s+place|where\s+it\s+is|behind|(?:in|on|at)\s+(?:the\s+|my\s+)?(?:perps?|aftermath|margin|navi|suilend"
+                   r"|ember|prime|matrixdock|market|account|position|lending))\b", re.I)
+# a wallet top-up, read by ONE pattern both where its step is skipped and where its amount is read ("add another 5 usdc from my wallet"
+# was lent on the best market AND added; "top it up with 5 usdc from my wallet" was skipped and never added: review 3)
+_TOPUP = (r"\b(add(?:ing)?|top(?:ping)?\s+(?:it\s+|that\s+|this\s+|them\s+)?up(?:\s+with)?)\s+((?:another\s+|an?\s+extra\s+|extra\s+|an?\s+additional\s+|additional\s+)?"
+          r"(?:\$?\d+(?:\.\d+)?\s*)?(?:more\s+)?(?:[a-z]+\s+)?(?:more\s+)?)(?:from|out\s+of)\s+(?:my\s+|the\s+)?wall?et\b")
+_TOPUP_RE = re.compile(_TOPUP, re.I)
+_TOPUP_CL = re.compile(r"^\s*(?:and\s+)?(?:also\s+)?%s[\s.!]*$" % _TOPUP, re.I)
+# a money verb said after "to" is the order only after an ask: "i want / i'd love / we have / it's time / help me / you need to …" (read whole:
+# review 3). Any other lead talks about a move — "he told me to …", "i managed to …", "approvals needed to …", "the button to … is gone", "how
+# much gas to …", "steps to …", "i forgot to …" — and is no order (read whole, they built the move; before, the cut at "to" hid them)
+_ASK_LEAD = re.compile(r"^\s*(?:(?:please|pls|kivy|hey|hi|hello|ok|okay|alright|yes|yeah|now|just|and|then|first|also|but)\s*,?\s+)*(?:(?:i|we)(?:'d|\s+would"
+                       r"|\s+really|\s+just|\s+also|\s+still|\s+actually|\s+now|\s+truly){0,3}\s+(?:want|wanna|need|like|love|wish|have|got|gotta)|want|need|have|got"
+                       r"|(?:i|we)'?ve\s+got|(?:i|we)(?:'m|\s+am|'re|\s+are)\s+(?:going|gonna)|(?:you|kivy)\s+(?:need|have|must)|(?:please\s+)?help\s+(?:me|us)"
+                       r"|(?:it'?s\s+|it\s+is\s+)?(?:high\s+)?time|(?:please\s+)?proceed|use\b[^,;!?]{0,80}?)(?:\s+you)?\s+to\s*$", re.I)
+_AT_RATE = re.compile(r'\bat\s+(?:an?\s+)?(?:rate\s+of\s+)?\d+(?:\.\d+)?\s*(?:%|percent\b)', re.I)   # "lend it on navi at 9%": a rate, never a share
+_RATE_TEXT = ('Lending has no fixed term and no rate you can set: Kivy lends now at the market\'s current rate, and you can withdraw any time. '
+              'Say it without the rate to lend now, or ask "best rate for USDC" to compare.')
+_SRC_WORDS = set('lending lent lended savings saving deposits deposit deposited positions position markets market earn earning earnings yield yields '
+                 'supply supplied it that this them those these there here both each every everywhere all everything what where wherever which '
+                 'whichever either one ones any some a an protocols protocol places place best highest top lowest worst usual same kivy'.split())
+
+
+def _src_place(t, names=(), own=()):
+    """The place a step's words name after "from" / "out of", when Kivy reads it nowhere else: 'wallet' (also this wallet's own name, with or
+    without "wallet": "from slush", "from my okx wallet"), 'other:<name>' (another connected account), the word itself (a place Kivy doesn't
+    know), or None (a lending word, a coin, "it", a .sui name, … — read as before). A wallet top-up ("plus 5 from my wallet") is not the
+    source. names: the connected accounts' names; own: this wallet's."""
+    t = re.split(r'\b(?:plus|including|incl\.?|together\s+with|along\s+with|as\s+well\s+as|and\s+also)\b', t or '', maxsplit=1, flags=re.I)[0]
+    m = re.search(r"\b(?:from|out\s+of|outta)\s+(?:of\s+)?(?:my\s+|the\s+|our\s+)?([a-z][\w.@'-]*)(?:\s+([a-z]+))?", t, re.I)
+    if not m:
+        return None
+    w, nxt = m.group(1).lower().rstrip('.'), (m.group(2) or '').lower()
+    if w == 'after' and nxt == 'math':
+        return 'after math'
+    if w == 'main' and not re.match(r'account$|acct$|wall?ets?$', nxt):
+        return None                                   # "outta main": the main market of the coin's protocol, read as before
+    if re.match(r'wall?ets?$', w) or (w in own and not re.match(r'exchanges?$|cex$', nxt)) \
+            or ((ckey(w) or COIN_NAMES.get(w)) and re.match(r'wall?ets?$', nxt)):   # "from my sui wallet"
+        return 'wallet'
+    if w in names and w not in own:                   # another connected account: Kivy works in the connected one only
+        return 'other:' + w
+    if w.endswith('.sui') or w.startswith('@') or w in _SRC_WORDS or ckey(w) or lend_token(w) or COIN_NAMES.get(w) \
+            or chain_market(w)[0] or CHAIN_PERPS.search(w):
+        return None
+    return m.group(1).rstrip('.')
+
+
+def _held(c):
+    """The words of a step that say its coins were taken out or received already (_HELD), or None. Its own verb said first with its place
+    keeps it a step: "withdraw the 5 usdc from perps that i received yesterday", "withdraw the 5 usdc i got from bob from perps" are still
+    in perps (review 3, 2026-11-28); "take the usdc i withdrew from navi" is not. "what i('ve) got / received IN perps" is where they are now."""
+    h = _HELD.search(c or '')
+    if h and _NOW_V.search(c[:h.start()]) and (re.search(r'\b(?:from|out\s+of|off)\b', c[:h.start()], re.I)
+                                               or len(re.findall(r'\b(?:from|out\s+of)\b', c[h.end():], re.I)) >= 2):
+        return None
+    if h and re.match(r"\s+(?:in|on|at|inside)\s+(?:my\s+|the\s+|our\s+)?(?:aftermath\s+)?(?:perps?|perpetuals?|margin|aftermath|futures|navi|suilend|ember"
+                      r"|matrixdock|prime|lending)\b", c[h.end():], re.I):
+        return None
+    return h
+
+
+def _kept(msg, clauses, coin, have):
+    """What a request says stays where the money is ("… except 10", "… but keep 10%", "…, leave 25 there", "keep 10 in perps"), in coins
+    of have, or None (none said; a kept amount of another coin, or one kept for gas: "but keep 0.1 sui for gas")."""
+    m = next((x for x in (_STAY.match(c) for c in clauses) if x), None) or _KEEP_N.search(msg or '')
+    if not m or re.match(r'\s*(?:[a-z]+\s+)?for\s+(?:gas|fees?)\b', m.string[m.end(1):], re.I):
+        return None
+    if m.group(2):                                    # "keep 10%": that share of what is there
+        return float(have) * min(float(m.group(1)), 100) / 100
+    c = m.group(3) and (ckey(m.group(3)) or COIN_NAMES.get(m.group(3).lower()))
+    return None if c and str(c).lower() != str(coin).lower() else float(m.group(1))
+
+
+def _keep_text(have, n, coin, where, verb='withdraw', to=''):
+    """"All but N" asked as the one amount to take: "withdraw 290 USDC from navi main" (or "move 290 USDC from perps to navi") leaves 10."""
+    if n >= have - 1e-9:
+        return 'You have %s %s on %s, so nothing is left to %s after keeping %s there.' % (dec(have), disp(coin), where, verb, dec(n))
+    return 'Say the amount to %s as one number — e.g. "%s %s %s from %s%s" leaves %s there.' % (verb, verb, dec(have - n), disp(coin), where,
+                                                                                            ' to ' + to if to else '', dec(n))
 
 
 def inproto(msg, address):
@@ -252,11 +364,20 @@ def fix_chain_typos(msg):
                            for r in lend_rates_all() if r.get('token')})
     except Exception:
         coin_names = {}
+    names = name_spans(msg)
+
     def fix(m):
         w = m.group(0)
         lw = w.lower()
+        if in_span(names, m.start()):
+            return w                                      # part of a recipient ("ravi.sui", "@navid"): never "corrected" into somebody else (2026-11-25)
         if lw in REAL_WORD_TYPOS:
             return REAL_WORD_TYPOS[lw]
+        if re.search(PAST_LEAD, msg[:m.start()], re.I) and re.match(r'with?d?rew$|withdrawn$|wi\w*rew$', lw):
+            return 'withdrew' if lw != 'withdrawn' else w   # "the usdc i withdrew / i (just) witdrew …": a report keeps its tense, never "i withdraw" (reviews 2, 3)
+        if lw in ('withdrew', 'withdrawn') and re.search(r'(?:^|[,;!?:]|\.\s)\s*(?:(?:and|then|ok|okay|please|pls|kivy|hey)\s+)*$', msg[:m.start()], re.I) \
+                and not re.search(r'\bnow\s+(?:lend|send|swap|deposit|put|move|transfer|convert|park|stake)\b', msg[m.end():], re.I):
+            return 'withdraw'                               # "withdrew 20 usdc from aftermath then deposit …": the order, said back as before (review 3)
         if len(lw) < 4 or lw in NEVER_FIX or lw in REAL_COINS or lw in CHAIN_VOCAB or lw in coin_names or ckey(w) or lend_token(w) or lw in ENGLISH:
             return w                                      # a real English word ("what", "lending") is never "corrected"
         v = difflib.get_close_matches(lw, CHAIN_VOCAB, n=1, cutoff=0.75)
@@ -272,6 +393,11 @@ def typo_chain(msg, address):
     n = fix_chain_typos(msg)
     if n == msg:
         return None
+    try:                                             # the words as typed meet the read guard first: a report, a question about a move or its status
+        if read_guard(msg, address) is GUARD_AI:     # is nothing to sign, whatever the fixed words read as (review 3, 2026-11-28)
+            return None
+    except Exception:
+        pass
     try:                                             # a typo gets exactly what the fixed words get (2026-10-25: "withdaw $0.50 from ember")
         r = widget_reply(n, address)
     except Exception:
@@ -279,8 +405,17 @@ def typo_chain(msg, address):
     if r and isinstance(r.get('widget'), dict):
         r['text'] = 'Read as: "%s". %s' % (n, r.get('text') or '')
         return r
+    said = r
+    try:
+        ai = said is None and read_guard(n, address) is GUARD_AI
+    except Exception:
+        ai = False
+    if ai:                                           # a question or "don't …" with a typo: nothing to sign (the guard sent it to the AI, and the
+        return None                                  # chain reader below never sees the guard: "don't witdraw … and send it to bob.sui" built, 2026-11-27)
     r = chain_parse(n, address)
     if r and isinstance(r.get('widget'), dict) and r['widget'].get('type') == 'chain':
+        if said and said.get('text') and not said.get('plan'):   # the readers refused the fixed words ("… and don't lend it"): no plan behind their back (2026-11-25)
+            return dict(said, text='Read as: "%s". %s' % (n, said['text']))
         r['text'] = 'Read as: "%s". %s' % (n, r.get('text') or '')
         return r
     return None
@@ -390,6 +525,39 @@ def fanout_parse(msg, address):
         return {'text': 'Each coin of a split can be lent or kept in your wallet — sending isn\'t part of a split yet. Send it as its own step.'}
     lend = re.search(r'\b(?:lend|deposit|put|park|supply|stake|earn)\w*\b', tail, re.I)
     mk = (chain_market(tail)[0] or 'best') if lend else 'best'
+
+    def split_sinks():
+        """Each coin's step (lent where the message says, or kept), and the refusal when a coin can't be lent there. The same for every
+        start, so it is read before "which one should I start from?" too (every button met "DEEP can't be lent on NAVI": review 2)."""
+        per = {}                                     # "lend the SUI on navi and the DEEP on suilend" / "keep the DEEP": each coin its own place
+        for to, _ in legs:                           # (review 2026-10-25: the split read one market for all coins and lent both on NAVI)
+            names = [x for x, v in COIN_NAMES.items() if v == to] + [to.lower(), disp(to).lower()]
+            alt = '|'.join(sorted({re.escape(x) for x in names if x}, key=len, reverse=True))
+            pm = re.search(r'\b(?:the\s+)?(?:%s)\b\s+(?:on|in|into|at|to|with)\s+(.+?)(?=\s*(?:,|;|\band\b|\bthen\b|$))' % alt, tail, re.I)
+            if pm and chain_market(pm.group(1))[0]:
+                per[to] = ('lend', chain_market(pm.group(1))[0])
+            elif re.search(r'\bkeep\s+(?:the\s+)?(?:%s)\b' % alt, tail, re.I):
+                per[to] = ('keep', None)
+        sinks, bad = [], []
+        for i, (to, f) in enumerate(legs):
+            lend_i, mk_i = (per[to][0] == 'lend', per[to][1]) if to in per else (bool(lend), mk)
+            k = {'op': 'lend' if lend_i else 'keep', 'to': to, 'amount': {'rest': True} if i == len(legs) - 1 else {'frac': round(f, 6)}}
+            if lend_i:
+                rows = lend_rows_for(to)
+                if mk_i.startswith('fam:'):
+                    rows = [x for x in [fam_pick(rows, mk_i[4:])] if x]   # the protocol's main market first (review P-13)
+                elif mk_i not in ('best', 'there'):
+                    rows = [x for x in rows if x['market'] == mk_i]
+                if not rows:
+                    bad.append(to)
+                    continue
+                k['market'], k['apr'] = rows[0]['market'], round(float(rows[0]['total_apr']), 2)
+            sinks.append(k)
+        if not bad:
+            return sinks, None
+        where = '; '.join('%s: %s' % (disp(c), ', '.join(LEND_MKTS.get(x['market'], x['name']) for x in lend_rows_for(c)) or 'nowhere Kivy supports') for c in bad)
+        wname = LEND_MKTS.get(mk) or (mk[4:].title().replace('Navi', 'NAVI') if mk.startswith('fam:') else 'that market')
+        return sinks, {'text': '%s Where each can be lent — %s.' % (PAUSED.cant(' and '.join(disp(c) for c in bad), mk.replace('fam:', ''), wname), where)}
     XW.fan_depth = 1
     try:
         r = chain_parse(head + ', then keep it in my wallet', address)
@@ -399,6 +567,9 @@ def fanout_parse(msg, address):
         return None
     w = r.get('widget') or {}
     if w.get('type') == 'choose':                      # "which one should I start from?": each choice keeps the split
+        no = split_sinks()[1]
+        if no and str(r.get('text')).endswith(START_Q):
+            return no
         for o in w.get('options') or []:
             if isinstance(o.get('ask'), str):
                 o['ask'] = re.sub(r',\s*then keep it in my wallet\s*$', '', o['ask']) + ', then ' + msg[start:]
@@ -412,34 +583,9 @@ def fanout_parse(msg, address):
     coin = 'USDC' if src.get('op') == 'perps_out' else src.get('coin')
     est = float(w['steps'][-1].get('q') or 0)
     steps = w['steps'][:-1]
-    per = {}                                         # "lend the SUI on navi and the DEEP on suilend" / "keep the DEEP": each coin its own place
-    for to, _ in legs:                               # (review 2026-10-25: the split read one market for all coins and lent both on NAVI)
-        names = [x for x, v in COIN_NAMES.items() if v == to] + [to.lower(), disp(to).lower()]
-        alt = '|'.join(sorted({re.escape(x) for x in names if x}, key=len, reverse=True))
-        pm = re.search(r'\b(?:the\s+)?(?:%s)\b\s+(?:on|in|into|at|to|with)\s+(.+?)(?=\s*(?:,|;|\band\b|\bthen\b|$))' % alt, tail, re.I)
-        if pm and chain_market(pm.group(1))[0]:
-            per[to] = ('lend', chain_market(pm.group(1))[0])
-        elif re.search(r'\bkeep\s+(?:the\s+)?(?:%s)\b' % alt, tail, re.I):
-            per[to] = ('keep', None)
-    sinks, bad = [], []
-    for i, (to, f) in enumerate(legs):
-        lend_i, mk_i = (per[to][0] == 'lend', per[to][1]) if to in per else (bool(lend), mk)
-        k = {'op': 'lend' if lend_i else 'keep', 'to': to, 'amount': {'rest': True} if i == len(legs) - 1 else {'frac': round(f, 6)}}
-        if lend_i:
-            rows = lend_rows_for(to)
-            if mk_i.startswith('fam:'):
-                rows = [x for x in [fam_pick(rows, mk_i[4:])] if x]   # the protocol's main market first (review P-13)
-            elif mk_i not in ('best', 'there'):
-                rows = [x for x in rows if x['market'] == mk_i]
-            if not rows:
-                bad.append(to)
-                continue
-            k['market'], k['apr'] = rows[0]['market'], round(float(rows[0]['total_apr']), 2)
-        sinks.append(k)
-    if bad:
-        where = '; '.join('%s: %s' % (disp(c), ', '.join(LEND_MKTS.get(x['market'], x['name']) for x in lend_rows_for(c)) or 'nowhere Kivy supports') for c in bad)
-        wname = LEND_MKTS.get(mk) or (mk[4:].title().replace('Navi', 'NAVI') if mk.startswith('fam:') else 'that market')
-        return {'text': '%s can\'t be lent on %s. Where each can be lent — %s.' % (' and '.join(disp(c) for c in bad), wname, where)}
+    sinks, no = split_sinks()
+    if no:
+        return no
     for (to, f), k in zip(legs, sinks):
         part = est * f
         if to != coin:
@@ -465,6 +611,123 @@ def fanout_parse(msg, address):
     return {'text': 'Here is the plan: %d steps in one transaction — you approve once, and if any step fails nothing happens.' % len(steps),
             'widget': dict({'type': 'chain', 'steps': steps, 'spec': spec, 'fee_pct': rev_fee_pct() if any(to != coin for to, _ in legs) else 0},
                            **({'pick': w['pick']} if w.get('pick') else {}))}
+
+
+START_Q = 'Which one should I start from?'
+_CANT_FIT = "I can't fit all of that into one transaction"
+
+
+def _mkt_only(x):
+    """The coverage refusal of a market name only ("…isn't in the plan: Prime."), never a coin, a transfer or the perps account."""
+    m = re.match(r"%s — this part isn't in the plan: (.+?)\. One transaction" % _CANT_FIT, str((x or {}).get('text') or '') if isinstance(x, dict) else '')
+    return bool(m) and all(p.strip() in {n for _, n in _MKT_WORDS} for p in m.group(1).split(','))
+
+
+def start_choice(msg, clause, cands, address, said, m2=None):
+    """"Which one should I start from?" when several positions fit the source (2026-11-27). Each button is the request as it stands,
+    with only that position named: its market words swapped for the exact market ("NAVI" alone is the protocol, so tapping NAVI
+    main asked the same question again), or "from <market>" put after the coin; the coin too when the positions hold different
+    coins. The amount, a wallet top-up, a move's destination and the later steps stay as typed (rebuilt buttons lost them).
+    Every button is read here as its tap will be (chain_parse) and next to the request read with only that position (start_only):
+    a button is offered only when both do the same, so a position the request can't use is left out, and when none is left the
+    answer is the one-position answer ("…isn't in the plan: the perps account"), never a choice whose tap swaps the source.
+    clause: the source clause in msg; said: it names the coin; m2: a move's "from A to B" match on the clause."""
+    i0 = max(msg.find(clause), 0)
+    lo, hi = m2.span(1) if m2 else (0, len(clause))   # where the reader took the source market from
+    key, m = _mkt_hit(clause[lo:hi])
+    many = not said and len({r['coin'] for r in cands[:4]}) > 1
+    coin_at = None                                    # just after the coin word, as typed
+    for w in re.finditer(r'[A-Za-z][A-Za-z0-9.]*', clause):
+        lw = w.group(0).rstrip('.')
+        if said and lw.lower() not in ('navi', 'suilend', 'ember', 'prime', 'main', 'matrixdock') \
+                and str(COIN_NAMES.get(lw.lower()) or ckey(lw) or '').lower() == cands[0]['coin'].lower():
+            coin_at = w.start() + len(lw)
+            break
+    src_end = len(re.split(_DEST_TO, clause, maxsplit=1, flags=re.I)[0].rstrip(' ,.!?'))
+    gen = re.search(r'(?i)\b(?:from|out\s+of|off)\s+(?:my\s+|the\s+)?(?:lending|lent|savings|deposits?|positions?|markets?|earn|kivy)(?:\s+(?:positions?|markets?|accounts?))?\b',
+                    clause[:src_end])                 # "from lending": the market takes its place ("…from suilend main from lending" read "lending" as a lend)
+
+    def ask(r):
+        mk = MKT_EXACT.get(r['id'], r['name'])
+        cw = r['coin'] + ' ' if many else ''
+        if key:                                       # "withdraw 5 usdc from navi …" -> "… from navi main …"
+            a, b = lo + m.start(), lo + m.end()
+            p = re.search(r'(?i)\b(?:from|out\s+of|off|on|in)\s+(?:the\s+|my\s+)?$', clause[:a]) if cw else None
+            j = p.start() if p else a
+            new = clause[:j] + cw + clause[j:a] + mk + clause[b:]
+        elif m2:                                      # "move my usdc from cetus to navi": before "from cetus", which stays
+            new = clause[:m2.start()] + cw + 'from %s ' % mk + clause[m2.start():]
+        elif gen:
+            new = clause[:gen.start()] + cw + 'from ' + mk + clause[gen.end():]
+        else:                                         # no market said: after the coin, or at the end of the source words
+            at = coin_at if coin_at is not None else src_end
+            new = clause[:at] + (' ' + cw.strip() if cw else '') + ' from ' + mk + clause[at:]
+        tail = msg[i0 + len(clause):]
+        return msg[:i0] + new + (' ' if new[-1:].isalnum() and tail[:1].isalnum() else '') + tail   # ("withdraw-then-swap" is cut at "then")
+
+    def choice(rs):
+        return {'text': START_Q, 'widget': {'type': 'choose', 'options': [{'label': '%s on %s' % (r['coin'], r['name']), 'sub': '%s lent' % dec(r['lent']),
+                                                                           'ask': a} for r, a in rs]}}
+    opts = [(r, ask(r)) for r in cands[:4]]
+    if getattr(XW, 'start_probe', 0):                 # a button being read below: its own buttons are not read again
+        return choice(opts)
+    read = []
+    XW.start_probe = 1
+    try:
+        for r, a in opts:                             # the button as its tap reads it, and the request with only that position
+            try:
+                tap = chain_parse(a, address)
+                XW.start_only = [r]
+                try:
+                    one = chain_parse(msg, address)
+                finally:
+                    XW.start_only = None
+            except Exception:                         # unread: the button stays, as it was before this check
+                tap = one = 'unread'
+            try:                                      # no chain either way: what the exact readers (never the AI) make of the tap
+                card = widget_reply(a, address) if tap is None and one is None else None
+            except Exception:
+                card = None
+            read.append((r, a, tap, one, card))
+    finally:
+        XW.start_probe = 0
+    wt = lambda x: (x.get('widget') or {}).get('type') if isinstance(x, dict) else None
+    spec = lambda x: (x.get('widget') or {}).get('spec')
+
+    def same(r, a, tap, one, card):
+        if tap == 'unread':
+            return True
+        if wt(tap) != wt(one) or (wt(tap) == 'chain' and spec(tap) != spec(one)):
+            return False                              # the tap would do something else than the request does with that position
+        if tap is None:                               # no chain: a button only when the exact readers build a card from its own market
+            w = card.get('widget') if isinstance(card, dict) and isinstance(card.get('widget'), dict) else {}   # ("withdraw 5 usdc … and swap
+            src = (w.get('spec') or {}).get('source') or {}   # it to sui": its slider); a tap the AI would answer is no button ("how much gas to
+            return one is None and (src.get('market') == r['id'] or (w.get('type') == 'withdraw' and w.get('protocol') == r['id']   # move my margin
+                                                                     and str(w.get('coin')).lower() == r['coin'].lower()))           # to navi?", review 2)
+        return wt(tap) == 'chain' or (wt(tap) == 'choose' and not str(tap.get('text')).endswith(START_Q))
+    ok = [(r, a) for r, a, tap, one, card in read if same(r, a, tap, one, card)]
+    # a market said outside the steps ("navi prime is paused, withdraw my usdc from navi", "suilend is too risky, …"): every other button
+    # fails the coverage check for not carrying it, so only that market was left, maybe the one to avoid. Never offered alone: asked in
+    # words (review 2, 2026-11-28)
+    off = [r for r, a, tap, one, card in read if (r, a) not in ok and _mkt_only(one)]
+    if ok and off:
+        return say_which(cands, off[0])
+    if ok:
+        return choice(ok)
+    said_no = [x for _, _, _, x, _ in read if isinstance(x, dict) and x.get('text') and not x.get('widget')]
+    if said_no:                                       # what the request gets with one position: "…isn't in the plan: the perps account"
+        return next((x for x in said_no if x['text'].startswith(_CANT_FIT)), said_no[0])
+    if all(x is None for _, _, _, x, _ in read):      # not a chain with one position either ("how much gas to move my margin…?"):
+        return None                                   # the other readers answer it, as they would with one position
+    return say_which(cands, cands[0])
+
+
+def say_which(cands, ex):
+    """"Which one should I start from?" in words: every position that fits (with its coin when they differ), e.g. the market of ex."""
+    many = len({r['coin'] for r in cands}) > 1
+    where = ', '.join(('%s on %s' % (disp(r['coin']), r['name'])) if many else r['name'] for r in cands)
+    return {'text': '%s %d %s (%s). Say the one to start from, e.g. "… from %s".' % ('Your coins are in' if many else 'Your %s is on' % disp(cands[0]['coin']),
+                                                                                 len(cands), 'positions' if many else 'markets', where, MKT_EXACT.get(ex['id'], ex['name']))}
 
 
 def chain_parse(msg, address):
@@ -493,13 +756,16 @@ def chain_coverage(msg, r):
     body = re.sub(r'0x[0-9a-fA-F]{6,}|(?<![\w.])@?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.sui\b', ' ', msg, flags=re.I)
     body = re.sub(r'(?<=[A-Za-z0-9%)])\.\s+(?=[A-Za-z])', ', ', body)   # read it the way the reader does: sentences are steps
     body = STAKED_ASK.sub(' staked ', body)          # "the best staked sui" became sSUI/vSUI/haSUI in the plan
+    body = re.sub(r'(?i)\b(my|the|your|our)\s+([a-z]{2,10})\s+(wall?et)\b', lambda m: m.group(1) + ' ' + m.group(3)   # "from my sui wallet"
+                  if ckey(m.group(2)) or COIN_NAMES.get(m.group(2).lower()) else m.group(0), body)   # names a wallet, no SUI step ("my BUCK account" stays)
     body = pieces_rewrite(body)                      # "empty my USDC deposit on X" = a withdrawal, as the reader reads it (2026-11-08)
     missing = []
-    for wd in re.findall(r'[A-Za-z][A-Za-z0-9]{1,9}', body):
+    ctext = re.sub(r'0x[0-9a-f]{4,}…?[0-9a-f]*|(?<![\w.])@?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.sui\b', ' ', text)   # the card's coins only: the "sui" of "bob.sui" is
+    for wd in re.findall(r'[A-Za-z][A-Za-z0-9]{1,9}', body):                                             # no SUI step ("… as sui and send it to bob.sui": review 3)
         c = ckey(wd) or lend_token(wd)
         if c and wd.lower() not in ('my', 'all', 'it', 'to', 'on', 'in', 'of', 'and', 'the', 'max', 'half', 'rest', 'usd', 'dollars', 'dollar',
                                    'up', 'out', 'back', 'more', 'any', 'one', 'two', 'free', 'go', 'get', 'put', 'add', 'pay') \
-                and not re.search(r'(?<![a-z0-9])(?:%s|%s)(?![a-z0-9])' % (re.escape(disp(c).lower()), re.escape(c.lower())), text) and disp(c) not in missing:
+                and not re.search(r'(?<![a-z0-9])(?:%s|%s)(?![a-z0-9])' % (re.escape(disp(c).lower()), re.escape(c.lower())), ctext) and disp(c) not in missing:
             missing.append(disp(c))                  # whole words: "sui" inside "Suilend" once hid a dropped SUI withdrawal
     for word, name in _MKT_WORDS:
         if re.search(r'\b%s\b' % word, body, re.I) and name.lower() not in text and name not in missing:
@@ -510,7 +776,8 @@ def chain_coverage(msg, r):
     for n in re.findall(r'(?<![\w.])@?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.sui\b', msg, re.I):
         if n.lower() not in text:
             missing.append('the transfer to %s' % n)
-    if CHAIN_PERPS.search(body) and 'perps' not in text:
+    if CHAIN_PERPS.search(re.sub(r'(?i)\b(?:collateral|margin)(?:\s+[a-z]{2,10})?\s+(?:on|in|at|from|out\s+of|off)\s+(?:the\s+|my\s+)?(?:suilend|navi|ember|matrixdock|prime)\b',
+                                 ' ', body)) and 'perps' not in text:   # ("my collateral on suilend" is a lending deposit, never the perps account: 2026-11-27)
         missing.append('the perps account')
     # each clause that names a market is served by a step OF ITS KIND: a lend clause by a lend there, a withdraw clause by a
     # withdrawal from there (a "High Yield" withdrawal once satisfied a dropped "half into NAVI SUI High Yield" lend)
@@ -535,7 +802,7 @@ def chain_coverage(msg, r):
                 missing.append('the deposit on %s' % name)
     if not missing:
         return r
-    return {'text': "I can't fit all of that into one transaction — this part isn't in the plan: %s. One transaction takes one starting coin, "
+    return {'text': _CANT_FIT + " — this part isn't in the plan: %s. One transaction takes one starting coin, "
                     "at most 2 swaps, and each split part can be lent, sent or kept. Split it into two requests, or say it differently." % ', '.join(missing[:5])}
 
 
@@ -642,6 +909,15 @@ def _chain_parse(msg, address):
         or len(re.findall(r'\b(?:suilend|navi|ember|matrixdock)\b', msg, re.I)) >= 2)   # "withdraw USDC from suilend and navi": one approval, home
     if len(ops) < 2 and not single_move and not multi_from:
         return None                                  # one step: the normal cards handle it
+    inf = re.search(r'\b(?:withdr[ae]w\w*|take|pull|move|shift|send|transfer|lend|deposit|put|swap|convert|cash|redeem|remove)\b', msg, re.I)
+    if inf and re.search(r'\bto\s+$', msg[:inf.start()], re.I) and not _ASK_LEAD.match(re.split(r'[,;!?]|\.(?!\S)', msg[:inf.start()])[-1]):
+        return None                                  # "he told me to move …", "how much gas to move …?": talk about a move, no order (review 3)
+    # a send step to an address no one can own: refused before any question or choice below — "Which one should I start from?"
+    # offered options that each sent to 0x0, and only the pick met the refusal (review 2026-11-26). Only the send steps' own
+    # recipients are read, as the step below reads them; a .sui name is resolved, and refused, where its step is built.
+    why = payees_refusal((who, '') for c, v in zip(clauses, verbs) if v == 'send' for _, _, who, _ in chain_sends(c))
+    if why:
+        return {'text': why}
     accts = xw_accounts(address)
     ow = PERPWORDS.other_wallet(msg, [n for x in accts for n in list(x.get('n') or []) + (x.get('w') or '').lower().split()[:1]])
     if ow and len(accts) < 2:                         # "withdraw from navi on my ledger wallet, deposit to perps on my slush wallet" (C8);
@@ -655,7 +931,7 @@ def _chain_parse(msg, address):
         return {'text': K()['no_wallet']}
     if not ADDR_RE.match(address or ''):
         return None
-    lent = lend_positions_rows(address)
+    lent = getattr(XW, 'start_only', None) or lend_positions_rows(address)   # (start_only: the start choice reading the request with one position)
     hold = dict(all_balances(address) or {})
     src, swaps, sinks, hand, last_mkt = None, [], [], None, None
     for c, v in zip(clauses, verbs):
@@ -684,7 +960,8 @@ def _chain_parse(msg, address):
             continue
         if not v:
             continue
-        if re.search(r'\b(?:leave|keep)\b.*\b(?:deposited|where\s+it\s+is|in\s+place|lent|there)\b', c, re.I):
+        st = _STAY.match(c) if src and src['op'] in ('withdraw', 'perps_out') else None   # "…, leave 25 there": what stays where the start
+        if st or re.search(r'\b(?:leave|keep)\b.*\b(?:deposited|where\s+it\s+is|in\s+place|lent|there)\b', c, re.I):   # is, read with it (_kept)
             continue                                 # "leave the other half deposited": nothing to do
         if src is None and v in ('lend', 'send', 'keep', 'swap') and re.search(r"\b(?:from|in|of)\s+my\s+wallet\b|\bi\s*(?:have|'ve\s+got|got)\b", c, re.I):
             mw = re.search(r'(\d+(?:\.\d+)?)\s+([A-Za-z]+)', AM.plain_text(c))   # never a count or a date (round 2)
@@ -765,7 +1042,16 @@ def _chain_parse(msg, address):
                     continue                             # "…and withdraw it": already out
             if src:
                 return {'text': 'One starting coin per transaction, please. Split it into two requests.'}
-            frm = mk
+            if v == 'move' and _AT_RATE.search(c):   # "move my perps usdc to navi at 9%" moved 9% of it (review 3)
+                return {'text': _RATE_TEXT}
+            frm, c0, move_to_coin = mk, c, None      # c0: the clause before "… as USDC" is cut (the start choice's buttons keep it)
+            was = re.search(r'\bas\s+([A-Za-z]{2,10})\b|\bin\s+([A-Za-z]{2,10})\s*[?.!]*\s*$', c, re.I) if v == 'withdraw' else None
+            was_c = was and (ckey(was.group(1) or was.group(2)) or COIN_NAMES.get((was.group(1) or was.group(2)).lower()))
+            if was_c:                                # "withdraw 5 usdc from navi as sui and send it to bob.sui": the swap on the way, as a move's
+                c_wo = c[:was.start()] + c[was.end():]   # "as" (it was dropped: review 3); the start's coin is the one said without it
+                cw0 = chain_coins(chain_market(c_wo, hand)[1])[0]
+                if not cw0 or str(was_c).lower() != str(cw0[0]).lower():
+                    move_to_coin, c, coins = was_c, c_wo, cw0
             if v == 'move':                          # "move X from A to B": A is the source, B the lending target
                 m2 = re.search(r'\b(?:from|on|in|out\s+of)\s+(.+?)\s+(?:to|into|over\s+to)\s+(.+?)$', c, re.I)
                 mas = re.search(r'\bas\s+([A-Za-z]{2,10})\s*[?.!]*\s*$', c, re.I)          # "… to navi as USDC": swap on the way
@@ -773,8 +1059,6 @@ def _chain_parse(msg, address):
                     move_to_coin = ckey(mas.group(1)) or COIN_NAMES.get(mas.group(1).lower())
                     c = c[:mas.start()]
                     m2 = re.search(r'\b(?:from|on|in|out\s+of)\s+(.+?)\s+(?:to|into|over\s+to)\s+(.+?)$', c, re.I)
-                else:
-                    move_to_coin = None
                 if m2:
                     frm = chain_market(m2.group(1))[0]
                     to_mk = chain_market(m2.group(2))[0]
@@ -782,12 +1066,37 @@ def _chain_parse(msg, address):
                         sinks.append({'op': 'lend', 'mk': to_mk, 'amount': ('rest', None)})
                     elif CHAIN_PERPS.search(m2.group(2)):      # "move my usdc from suilend main to my perps account"
                         sinks.append({'op': 'perps', 'amount': ('rest', None)})
+                    elif single_move and re.match(r'(?:my\s+|the\s+)?wallet\b', m2.group(2).strip(), re.I):   # "move 5 usdc from navi to my wallet": a
+                        sinks.append({'op': 'keep', 'amount': ('rest', None)})   # withdrawal (it went to the AI; its start choice too, 2026-11-27)
                 else:                                # "move my margin to navi": from the perps account
-                    m3 = re.search(r'^(.*?)\b(?:to|into|over\s+to)\s+(.+?)$', c, re.I)
+                    m3 = re.search(r'^(.*?)%s\s+(.+?)$' % _DEST_TO, c, re.I)
                     if m3 and CHAIN_PERPS.search(m3.group(1)) and chain_market(m3.group(2))[0]:
                         sinks.append({'op': 'lend', 'mk': chain_market(m3.group(2))[0], 'amount': ('rest', None)})
                         m2 = m3
-            pz = m2.group(1) if v == 'move' and m2 else re.split(r'\b(?:to|into|over\s+to)\b', c, maxsplit=1, flags=re.I)[0]   # the source part only
+            pz = c[m2.start(1):m2.end(1)] if v == 'move' and m2 else re.split(_DEST_TO, c, maxsplit=1, flags=re.I)[0]   # the source part only
+            # the places said with "from" are read in the whole step: "move my usdc from cetus to navi" passed only "cetus", "move 5 usdc to
+            # navi from my wallet" nothing (reviews 2 and 3)
+            held = _held(c)                           # "the usdc i withdrew, lend it on navi" withdrew a lending position (review 2): it is in the wallet;
+            if held:                                  # "earlier today i withdrew my usdc from suilend, send it …" is that too, whatever market it names
+                cw = disp(coins[0]) if coins else 'it'   # (review 3)
+                return {'text': 'If %s is in your wallet now, there is nothing to withdraw first — say what to do with it, e.g. "lend 5 %s on NAVI".'
+                                % ('that %s' % cw if coins else cw, cw if coins else 'USDC')}
+            # a place Kivy can't reach, said as the source, is refused before anything is read from it ("from my deepbook margin" was the
+            # Aftermath account, "from my scallop account" a lending position: review 2, 2026-11-28)
+            away = PERPWORDS.unknown_source(c, account_names()) if not frm else None
+            if away:
+                return {'text': away}
+            # what stays where the money is ("… except 10", "…, leave 25 there"): never the amount (it withdrew the 10, or all of it); asked
+            # as the one amount to take (review 3). A move says where it goes.
+            kx = _KEEP_N.search(own_txt)
+            if kx:
+                kind, amt = chain_amount(own_txt[:kx.start()] + ' ' + own_txt[kx.end():])
+            stay = any(_STAY.match(x) for x in clauses)
+            dest = next((MKT_EXACT.get(k.get('mk')) or LEND_MKTS.get(k.get('mk')) or str(k.get('mk')).replace('fam:', '') if k['op'] == 'lend' else 'perps'
+                         for k in sinks if k['op'] in ('lend', 'perps')), '') if v == 'move' else ''
+            # (an amount typed is the amount, as before: "withdraw 20 usdc from perps …, leaving 20 in perps"; all, or a share that leaves
+            # something else, is asked)
+            asks_kept = lambda a, have, n: n is not None and kind != 'units' and (n > 0 if a == 'all' else abs(have - a - n) > 1e-6)
             if CHAIN_PERPS.search(pz) and not re.search(r'\b(?:suilend|navi|ember|matrixdock|prime|high\s*yield|lent|lending)\b', pz, re.I):
                 acct = perp_account(address, fresh=True)
                 if not acct.get('has'):
@@ -798,9 +1107,12 @@ def _chain_parse(msg, address):
                 a = 'all' if kind in (None, 'all', 'rest') else (round(free * amt, 6) if kind == 'frac' else amt)
                 if a != 'all' and a > free + 1e-9:
                     return {'text': 'Your perps account has %s USDC free — less than %s.' % (dec(free), dec(a))}
+                kn = _kept(msg, clauses, 'USDC', free)   # (into lending, "… except 10" said in the move: PERPSLEND.odd asks it)
+                if asks_kept(a, free, kn) and (stay or not (any(k['op'] == 'lend' for k in sinks) or 'lend' in verbs)):
+                    return {'text': _keep_text(free, kn, 'USDC', 'perps', 'move' if dest else 'withdraw', dest)}
                 src = {'op': 'perps_out', 'coin': 'USDC', 'amount': a, 'est': free if a == 'all' else a, 'px': 1.0}
                 hand, last_mkt = 'USDC', None
-                if v == 'move' and locals().get('move_to_coin') and move_to_coin != 'USDC':
+                if move_to_coin and move_to_coin != 'USDC':
                     swaps.append({'to': move_to_coin}); hand = move_to_coin
                 continue
             coin = coins[0] if coins else None
@@ -816,6 +1128,9 @@ def _chain_parse(msg, address):
             if (len(frms) >= 2 or every) and coin:
                 hit = lambda r, f: r['id'] == f or (f.startswith('fam:') and r['id'].split('-')[0] == f[4:])
                 many = [r for r in lent if r['coin'].lower() == coin.lower() and (every or any(hit(r, f) for f in frms))]
+                if len(many) >= 2 and kind != 'units' and (_kept(msg, clauses, coin, 1.0) or 0) > 0:   # what stays, from several markets: one amount each
+                    return {'text': 'Say one amount for each market ("0.1 from NAVI and 0.2 from Ember"), one amount for every market '
+                                    '("0.2 USDC from NAVI and Ember" = 0.2 from each), "all" or a share ("half").'}
                 if len(many) >= 2:
                     pz_src = re.sub(r'(?i)\b(?:plus|including|incl\.?|and|with|\+)\b[^,;]*?\bwallet\b', ' ', re.sub(r'0x\w+', ' ', pz))   # a wallet top-up's number is not a market's
                     if kind != 'units' and re.search(r'(?<![\w.])\d*\.?\d+(?!\s*%)', pz_src):   # a number AND "the rest / all / half":
@@ -861,7 +1176,7 @@ def _chain_parse(msg, address):
                                'px': r0.get('px') or coin_px(r0['coin']) or 0, 'first_est': a0,
                                'more': [{'market': r['id'], 'coin': r['coin'], 'amount': a, 'est': a} for r, a in picked[1:]]}
                         hand, last_mkt = r0['coin'], None
-                        if v == 'move' and move_to_coin and move_to_coin != hand:
+                        if move_to_coin and move_to_coin != hand:
                             swaps.append({'to': move_to_coin}); hand = move_to_coin
                         continue
                     each = lambda r: 'all' if kind in (None, 'all', 'rest') else round(r['lent'] * amt, 9)
@@ -871,30 +1186,61 @@ def _chain_parse(msg, address):
                            'more': [{'market': r['id'], 'coin': r['coin'], 'amount': each(r), 'est': r['lent'] if each(r) == 'all' else each(r)} for r in many[1:]],
                            'first_est': r0['lent'] if each(r0) == 'all' else each(r0)}
                     hand, last_mkt = r0['coin'], None
-                    if v == 'move' and move_to_coin and move_to_coin != hand:
+                    if move_to_coin and move_to_coin != hand:
                         swaps.append({'to': move_to_coin}); hand = move_to_coin
                     continue
+            own = [str(n).lower() for x in accts if str(x.get('a')).lower() == address.lower() for n in list(x.get('n') or []) + (x.get('w') or '').split()[:1]]
+            place = None if frm else _src_place(c, account_names(), own)
+            if place == 'wallet':                     # "withdraw 5 usdc from my wallet and send it …": the wallet is the start (a lending position
+                if not coin:                          # was used, review 2, 2026-11-28); "from slush" with Slush connected too (review 3)
+                    return {'text': 'Which coin should I start with, and how much?'}
+                have = spendable(coin, hold)
+                a = have * amt if kind == 'frac' else (have if kind in (None, 'all', 'rest') else amt)
+                if a > have + 1e-9:
+                    return {'text': 'Your wallet has %s %s, not %s.' % (dec(have), disp(coin), dec(a))}
+                kn = _kept(msg, clauses, coin, have)
+                if asks_kept(a if kind not in (None, 'all', 'rest') else 'all', have, kn):
+                    return {'text': _keep_text(have, kn, coin, 'your wallet', 'take')}
+                src = {'op': 'wallet', 'coin': coin, 'amount': a if kind == 'units' else round(a, 9), 'est': a, 'px': coin_px(coin) or 0, 'pick': kind is None,
+                       'max': round(have, 9)}
+                hand = coin
+                if move_to_coin and move_to_coin != hand:
+                    swaps.append({'to': move_to_coin}); hand = move_to_coin
+                continue
+            if place and place.startswith('other:'):  # another connected account named as the start: Kivy works in the connected one
+                return PERPWORDS.wallet_reply('from ' + place[6:])
+            if place:                                 # "from my exchange", "from af…" typed some other way: never a lending position instead
+                return {'text': PERPWORDS.unknown_from_text(place)}
             cands = [r for r in lent if (not coin or r['coin'].lower() == coin.lower())
                      and (not frm or frm == 'best' or (frm.startswith('fam:') and r['id'].split('-')[0] == frm[4:]) or r['id'] == frm)]
             if not cands:
                 return {'text': 'You have no %s lent%s through Kivy.%s' % (disp(coin) if coin else 'coins', (' on %s' % LEND_MKTS.get(frm, frm.replace('fam:', '').title())) if frm and frm != 'best' else '',
                                                                        lent_hint(address, coin, lead=': ') if coin and frm and frm != 'best' else '')}
             if len(cands) > 1:                        # several positions fit: ask, each choice re-sends the whole chain made precise
-                after = msg[msg.find(c) + len(c):].lstrip(' ,;') if c in msg else ''
-                aw = 'all' if kind in (None, 'all') else (dec(amt) if kind == 'units' else 'half')
-                return {'text': 'Which one should I start from?',
-                        'widget': {'type': 'choose', 'options': [{'label': '%s on %s' % (r['coin'], r['name']), 'sub': '%s lent' % dec(r['lent']),
-                                                                  'ask': ('withdraw %s %s from %s, %s' % (aw, r['coin'], r['name'], after)).strip(' ,')}
-                                                                 for r in cands[:4]]}}
+                # some of them named in a clause with no step ("navi prime is paused, withdraw my usdc from navi", "suilend is too risky,
+                # …"): to avoid or to use? Asked in words, never a choice of just those (review 2, 2026-11-28)
+                said = [k for k in (chain_market(x)[0] for x, vb in zip(clauses, verbs) if not vb and not LIST_ITEM_RE.match(x)) if k not in (None, 'best', 'there')]
+                named = [r for r in cands if any(r['id'] == k or (k.startswith('fam:') and r['id'].split('-')[0] == k[4:]) for k in said)]
+                if named and len(named) < len(cands):
+                    return say_which(cands, next(r for r in cands if r not in named))
+                big = max(cands, key=lambda x: float(x['lent']))   # what stays ("… except 10", "…, leave 25 there"): the position and the amount,
+                kn = _kept(msg, clauses, big['coin'], big['lent'])   # asked in words (every button withdrew the 10: review 3)
+                if asks_kept('all' if kind in (None, 'all', 'rest') else -1, big['lent'], kn):
+                    return {'text': say_which(cands, big)['text'].split(' Say the one')[0] + ' ' + _keep_text(big['lent'], kn, big['coin'],
+                                    MKT_EXACT.get(big['id'], big['name']), 'move' if dest else 'withdraw', dest)}
+                return start_choice(msg, c0, cands, address, bool(coins), m2 if v == 'move' else None)
             r = cands[0]
             a = 'all' if kind in (None, 'all', 'rest') else (round(r['lent'] * amt, 9) if kind == 'frac' else amt)
             if a != 'all' and a > r['lent'] + 1e-9:
                 return {'text': 'You have %s %s lent on %s — that is less than %s.' % (dec(r['lent']), r['coin'], r['name'], dec(a))}
+            kn = _kept(msg, clauses, r['coin'], r['lent'])
+            if asks_kept(a, r['lent'], kn):
+                return {'text': _keep_text(r['lent'], kn, r['coin'], MKT_EXACT.get(r['id'], r['name']), 'move' if dest else 'withdraw', dest)}
             src = {'op': 'withdraw', 'market': r['id'], 'coin': r['coin'], 'amount': a,
                    'est': r['lent'] if a == 'all' else a, 'px': r.get('px') or coin_px(r['coin']) or 0,
                    'pick': kind is None, 'max': r['lent']}     # no amount said: the card's picker starts at all (2026-10-24)
             hand, last_mkt = r['coin'], r['id']
-            if v == 'move' and move_to_coin and move_to_coin != hand:
+            if move_to_coin and move_to_coin != hand:
                 swaps.append({'to': move_to_coin}); hand = move_to_coin
             continue
         if v in ('use', 'swap') and src is None:     # the starting coin comes from the wallet
@@ -964,9 +1310,16 @@ def _chain_parse(msg, address):
                     return {'text': 'At most two swaps in one transaction — please split it.'}
                 swaps.append({'to': tgt}); hand = tgt
             continue
-        if (v == 'lend' or (v == 'use' and src)) and CHAIN_PERPS.search(c):   # "deposit into aftermath as margin", "use it as margin"
+        if v == 'lend' and _TOPUP_CL.match(c):     # "… and add (another) 5 usdc from my wallet, then lend it all on navi": a top-up of the start (read
+            continue                                  # below by the same pattern), never a lend on the best market (reviews 2 and 3, 2026-11-28)
+        if (v == 'lend' or (v == 'use' and src)) and CHAIN_PERPS.search(c) \
+                and not re.search(r'\b(?:from|out\s+of)\s+(?:my\s+|the\s+)?(?:aftermath\s+)?(?:perps?|perpetuals?|futures|margin|aftermath)\b', c, re.I):
+            # "deposit into aftermath as margin", "use it as margin"; never "lend it on navi from perps" (the perps account is where it comes
+            # from: it was "withdraw from navi, deposit into perps", review 2, 2026-11-28)
             sinks.append({'op': 'perps', 'amount': (kind, amt) if kind in ('frac', 'units') else ('rest', None)})
             continue
+        if v == 'lend' and _AT_RATE.search(c):     # "… lend it on navi at 9%" lent 9% of it (review 3): a rate, and Kivy sets none
+            return {'text': _RATE_TEXT}
         if v == 'lend':
             up = None if mk else PERPWORDS.unknown_place(c, lambda w: bool(ckey(w) or lend_token(w) or COIN_NAMES.get(w.lower())))
             if up:                                    # "put it in futures" was lent on the best market (scan 2026-11-14 C1): ask where
@@ -990,6 +1343,8 @@ def _chain_parse(msg, address):
                 to = resolve_recipient(who)
                 if not to:
                     return {'text': 'I couldn\'t find %s. Give a full 0x… address or a .sui name that exists.' % who}
+                if payee_refusal(to, who):           # an address no one can own (2026-11-26): never a step of a plan — perps sends too
+                    return {'text': payee_refusal(to, who)}
                 if to == address.lower():
                     return {'text': '%s…%s is your own wallet — sending there moves nothing. Remove it and ask again.' % (address[:6], address[-4:])}
                 sinks.append({'op': 'send', 'to': to, 'name': who, 'amount': (sk, sa),
@@ -1127,8 +1482,14 @@ def _chain_parse(msg, address):
             src['amount'] = src['est'] = round(sum(sizes), 9)
             sinks = others
     # "…including my remaining USDC in wallet": add the wallet's own coins of the same kind (2026-10-21)
-    pm = re.search(r'\b(including|incl\.?|plus|together\s+with|along\s+with|as\s+well\s+as|and\s+also|also\s+(?:add|use|put))\b(.{0,50}?)\bwallet\b', msg, re.I) \
-        or re.search(r'\b(and|with)\s+((?:all\s+)?(?:of\s+)?(?:my|the)\s+(?:remain\w*\s+|rest\s+of\s+|other\s+|leftover\s+|wallet\s+)?\w*\s*(?:in|from)\s+(?:my\s+)?)wallet\b', msg, re.I)
+    # (+ "and add 5 usdc from my wallet" / "top it up with …" by the one top-up pattern, "… with my wallet usdc": reviews 2 and 3, 2026-11-28 —
+    # a lend on the best market, and nothing; "with my wallet usdc as backup / for gas", "… with my wallet address" are no top-up)
+    pm = _TOPUP_RE.search(msg) \
+        or re.search(r'\b(including|incl\.?|plus|together\s+with|along\s+with|as\s+well\s+as|and\s+also|also\s+(?:add|use|put))\b(.{0,50}?)\bwallet\b', msg, re.I) \
+        or re.search(r'\b(and|with)\s+((?:all\s+)?(?:of\s+)?(?:my|the)\s+(?:remain\w*\s+|rest\s+of\s+|other\s+|leftover\s+|wallet\s+)?\w*\s*(?:in|from)\s+(?:my\s+)?)wallet\b', msg, re.I) \
+        or next((x for x in re.finditer(r"\b(with|plus)\s+((?:all\s+)?(?:of\s+)?(?:my|the)\s+)wallet(?:'s)?(?=\s+([a-z]{2,10})\b)", msg, re.I)
+                 if (ckey(x.group(3)) or COIN_NAMES.get(x.group(3).lower())) and not re.match(
+                     r"\s+[a-z]{2,10}\s+(?:as\s+(?:a\s+|my\s+)?(?:backup|fallback|reserve|buffer|cushion)|for\s+(?:gas|fees?))\b", msg[x.end():], re.I)), None)
     if pm and src['op'] == 'dust':
         return {'text': 'Sweep the dust on its own first, then add wallet coins in a second request.'}
     if pm and src['op'] == 'wallet':
@@ -1147,6 +1508,9 @@ def _chain_parse(msg, address):
             return {'text': 'I can add your wallet\'s %s only if it\'s the same coin as the withdrawal (%s). Swap it first, or say it as two steps.' % (disp(said[0]), disp(src['coin']))}
         have = spendable(src['coin'], hold)
         nm = AM.first(pm.group(2))
+        if nm is None and any(k['op'] == 'send' for k in sinks) and not re.search(r'\b(?:all|everything|entire|whole|max|remain\w*|rest|leftover)\b', pm.group(2), re.I):
+            return {'text': 'How much %s should I add from your wallet to the send? You have %s — say it as a number, e.g. "… plus 5 %s from my wallet".'
+                            % (disp(src['coin']), dec(have), disp(src['coin']))}   # never all of the wallet to someone else unasked (review 3)
         plus = nm if nm is not None else have
         if plus <= 0:
             return {'text': 'Your wallet has no %s to add.' % disp(src['coin'])}
@@ -1201,7 +1565,7 @@ def _chain_parse(msg, address):
                         nm = MKT_EXACT.get(r['market'], LEND_MKTS.get(r['market'], r['name']))
                         opts.append({'label': 'Use %s instead' % LEND_MKTS.get(r['market'], r['name']), 'sub': '%.2f%% a year' % float(r.get('total_apr') or 0),
                                      'ask': msg[:sp.start()] + nm + msg[sp.end():]})
-                return {'text': ('%s can\'t be lent on %s. It can be lent on: %s.' % (disp(hand), wname, ', '.join(where_ok))) if where_ok
+                return {'text': PAUSED.where_else(disp(hand), want.replace('fam:', ''), wname, ', '.join(where_ok), tail='It can be lent on') if where_ok
                         else '%s can\'t be lent on any market Kivy supports — it can only be kept in your wallet.' % disp(hand),
                         'widget': {'type': 'choose', 'options': opts} if opts else None}
             if src['op'] == 'withdraw' and row['market'] == src['market'] and hand == src['coin'] and not src.get('more') \
@@ -1305,7 +1669,7 @@ from .situations import (  # noqa: E402
     DUST_RE, DUST_TO_RE, REAL_COINS, STAKED_ASK, STAKED_NAMED, _mk_of, dust_coins, staked_line,
     staked_ranked)
 from .wordings import _pw_coin  # noqa: E402
-from .intent import ENGLISH, NEVER_FIX  # noqa: E402
+from .intent import ENGLISH, NEVER_FIX, PAST_LEAD  # noqa: E402
 from .chainreads import ADDR_RE, COINS, NET, all_balances, ckey, coin_icon, dec  # noqa: E402
 from .fallback import resolve_recipient  # noqa: E402
 from .lending import (  # noqa: E402
@@ -1314,3 +1678,5 @@ from .lending import (  # noqa: E402
 from .pieces import pieces_parse, pieces_rewrite  # noqa: E402
 from .txreads import rev_fee_pct, rev_lend_pct, slip_for, swap_quote  # noqa: E402
 from .sends import SEND_BRIDGE_RE, XW, xw_accounts  # noqa: E402
+from .hygiene import account_names  # noqa: E402
+from .readguard import GUARD_AI, read_guard  # noqa: E402

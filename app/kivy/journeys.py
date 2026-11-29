@@ -158,7 +158,8 @@ def coin_name(ct):
 
 
 def recent_activity(address, n=10):
-    """The wallet's latest transactions from the chain: time, status, what moved for THIS wallet, Kivy's label."""
+    """The wallet's latest transactions from the chain: time, status, what moved for THIS wallet, Kivy's label, and Kivy's warning on one
+    its wallet changed before signing (kivy/altered.py)."""
     q = ('query($a: SuiAddress!, $n: Int) { transactions(last: $n, filter: {affectedAddress: $a}) { nodes { digest sender { address } '
          'effects { status timestamp executionError { message abortCode module { name } } balanceChanges { nodes { owner { address } coinType { repr } amount } } } } } }')
     nodes = ((gql(q, {'a': address, 'n': n}) or {}).get('transactions') or {}).get('nodes') or []
@@ -177,6 +178,7 @@ def recent_activity(address, n=10):
     except Exception:
         pass
     labels = tx_labels([x['digest'] for x in nodes], owner=address)   # only what THIS wallet signed (audit nv #8)
+    warns = ALTERED.get([x['digest'] for x in nodes], owner=address)   # its own transactions its wallet changed before signing (2026-11-27)
     out = []
     for x in reversed(nodes):
         e = x.get('effects') or {}
@@ -191,8 +193,19 @@ def recent_activity(address, n=10):
             mv[sym] = mv.get(sym, 0) + int(b['amount']) / 10 ** dp
         out.append({'digest': x['digest'], 'time': e.get('timestamp'), 'ok': str(e.get('status')).upper() == 'SUCCESS',
                     'mine': norm((x.get('sender') or {}).get('address')) == norm(address), 'label': labels.get(x['digest']), 'err': tx_err_plain(e.get('executionError')),
-                    'moves': {k: v for k, v in mv.items() if abs(v) > 1e-9}})
+                    'moves': {k: v for k, v in mv.items() if abs(v) > 1e-9}, **({'warning': warns[x['digest']]} if x['digest'] in warns else {})})
     return out
+
+
+def tool_activity(address):
+    """The AI's get_activity tool (moved here from server.py, 2026-11-27): recent_activity for the model, newest last, with Kivy's warning
+    on a transaction its wallet changed before signing."""
+    if not address:
+        return {'error': 'no wallet connected'}
+    acts = sorted(recent_activity(address, 8), key=lambda x: str(x.get('time') or ''))
+    return {'newest_last': [{'time': str(x.get('time') or '')[:16].replace('T', ' ') + ' UTC', 'ok': x['ok'], 'what': x.get('label') or ('sent by you' if x['mine'] else 'received'),
+                             'moves': {disp(k): round(v, 9) for k, v in x['moves'].items()}, 'failed_because': x.get('err'), 'digest': x['digest'],
+                             **({'warning': x['warning']} if x.get('warning') else {})} for x in acts]}
 
 
 def tx_err_plain(err):
@@ -233,7 +246,7 @@ def activity_reply(msg, address):
         mv = ', '.join('%s%s %s' % ('+' if v > 0 else '−', dec(abs(v), 6), disp(k)) for k, v in a['moves'].items()) or 'no coin change'
         what = re.sub(r'^(?:chain|compose)\s+', '', a.get('label') or ('sent by you' if a['mine'] else 'received'))
         what = {'sendmany': 'Send'}.get(what, what[:1].upper() + what[1:])
-        return '• %s UTC — %s%s: %s' % (t, what, '' if a['ok'] else ' — FAILED (only the network fee was spent)', mv)
+        return '• %s UTC — %s%s: %s%s' % (t, what, '' if a['ok'] else ' — FAILED (only the network fee was spent)', mv, (' ⚠️ ' + a['warning']) if a.get('warning') else '')
     day = re.search(r'\b(today|yesterday)\b', msg, re.I)
     if day:
         want = time.strftime('%Y-%m-%d', time.gmtime(time.time() - (86400 if day.group(1).lower() == 'yesterday' else 0)))
@@ -352,9 +365,9 @@ COMMON_QS = [
     (r"^\s*(?:thanks?(?:\s+you)?|thx|ty|cheers|great|nice|cool|awesome|perfect|lol|haha+|👍|🙏)(?:\s+(?:kivy|so\s+much|a\s+lot))?\s*[!.]*\s*$",
      "Any time. Ask me whenever you want to move, lend or check something."),
     (r"\b(?:delete|clear|remove|erase|wipe)\s+(?:all\s+)?(?:my\s+)?(?:chats?|chat\s+history|conversations?|history)\b",
-     "Open the menu (top left) — each saved chat has a trash button. Deleting removes it from Kivy's server too. Your transactions stay on the chain; nobody can delete those."),
+     "Open the menu (top left) — each saved chat has a trash button, and Clear all removes them all. They're kept only in this browser. Your transactions stay on the chain; nobody can delete those."),
     (r"^\s*(?:log\s*out|logout|sign\s*out|disconnect(?:\s+(?:my\s+)?wallet)?)\s*[.!]*\s*$",
-     "Open the menu (top left), tap your wallet (\"… · connected\") › Disconnect all. That disconnects Kivy and signs you out on every device."),
+     "Open the menu (top left), tap your wallet (\"… · connected\") › Disconnect all. That disconnects Kivy here; if you're signed in here, it also signs you out on every device."),
     (r"^\s*(?:how\s+(?:do|can)\s+i\s+)?(?:connect|change|switch)\s+(?:my\s+|a\s+|the\s+|to\s+(?:another|a\s+different)\s+)?(?:wallet|account)s?\s*[?.!]*\s*$",
      "Open the menu (top left) › Connect wallet. To use another account, switch it in your wallet app — Kivy follows whichever account the wallet is set to."),
     (r"^\s*(?:what|which)\s+(?:coins?|tokens?|assets?|cryptos?)\s+(?:do\s+you\s+|can\s+you\s+|does\s+kivy\s+)?(?:support|have|trade|work\s+with|handle)\b.*$",
@@ -473,6 +486,16 @@ def journey_answers(msg, address):
                     img = None
                 out['widget'] = {'type': 'chart', 'symbol': sym, 'tf': '15m', 'image': img}
             return out
+    if pm and re.search(r'\bprice\b|\bhow\s+much\s+is\b', msg, re.I) and not (ckey(pm.group(1)) or lend_token(pm.group(1))):
+        mq = MKTQ.read(pm.group(1))                    # "price of dogecoin", "doge price": a perps market's live price, its chart too (2026-11-27)
+        ma = MKTQ.ask(mq, lambda x: 'price of %s' % x)
+        if ma:                                         # "price of oil": WTI or Brent? "price of dogecoins": "Did you mean DOGE?"
+            return ma
+        mk = perp_market(MKTQ.sym(mq)) if MKTQ.sym(mq) else {}
+        if mk.get('price'):                            # a currency pair is a rate, not dollars ("USDJPY … is 159.1", never "$159.1")
+            return {'text': '%s is %s%s right now (Aftermath perps price).' % (MARKETASK.named(mk['symbol']), '' if FX_RE.fullmatch(mk['symbol']) else '$',
+                                                                              dec(float(mk['price']), 6)),
+                    'widget': {'type': 'chart', 'symbol': mk['symbol'], 'tf': '15m', 'image': mk.get('image')}}
     if re.search(r'\bprices?\b', msg, re.I) and not re.search(r'\b(?:swap|send|lend|buy|sell|long|short|alert|when)\b', msg, re.I):
         cs = []                                          # "price of btc and eth": every coin named, live, no AI (2026-10-25)
         for w in re.findall(r'[A-Za-z][A-Za-z0-9]{1,9}', msg):
@@ -549,7 +572,7 @@ def choose_icons(w):
 # ── Names from the other reader modules (server split 2). The readers call each other in a cycle, so these imports come
 #    last: by the time any module reads this one, all of this module's own code is defined. Each name comes from the module
 #    that defines it and is held here, in this module's namespace, so the tests' S.name = fake reaches it (kivy.seam). ──
-from .perps import chart_symbol, num_plain, perp_account, perp_market, perp_market_list  # noqa: E402
+from .perps import FX_RE, chart_symbol, num_plain, perp_account, perp_market, perp_market_list  # noqa: E402
 from .situations import usd_small  # noqa: E402
 from .memory import tx_labels  # noqa: E402
 from .chainreads import COINS, all_balances, balances_text, ckey, coin_icon, dec, defi_positions, ecoins, gql, shadow_note  # noqa: E402
@@ -559,3 +582,5 @@ from .lending import (  # noqa: E402
     other_lent)
 from .cards import plan  # noqa: E402
 from .txreads import kivy_fee, swap_quote  # noqa: E402
+from . import altered as ALTERED  # noqa: E402
+from . import marketq as MKTQ, marketask as MARKETASK  # noqa: E402

@@ -13,7 +13,7 @@ from . import lendmoves as LENDMOVES
 from . import perpwords as PERPWORDS
 from .config import K, disp
 from .intentwords import INTENT_STOP, QUESTION_RE
-from .patterns import MKT_SPACE_RE, TICKER_WORD_RE
+from .patterns import MKT_SPACE_RE, NAME_SPAN_RE, TICKER_WORD_RE
 
 market_overview = None     # server.py's (Section 21): set by server.py once it is defined (a module never imports server.py)
 widget_reply = None        # server.py's (Section 7): set by server.py once it is defined (a module never imports server.py)
@@ -117,9 +117,10 @@ def plain_wording(t):
     return t if t != t0 else t0
 
 
-MAXLEV_Q_RE = re.compile(r"^\s*(?:what(?:'s|\s+is)\s+(?:the\s+)?|how\s+much\s+is\s+(?:the\s+)?)?(?:max(?:imum)?|highest|most|top)\s+leverage\s+(?:on|for|of|with|i\s+can\s+(?:use|get)\s+on)\s+(?:the\s+)?([A-Za-z0-9&]{2,12})(?:\s+(?:perps?|market))?\s*[?.!]*\s*$"
-                         r"|^\s*how\s+much\s+leverage\s+(?:can\s+i\s+(?:use|get|have)|is\s+(?:there|allowed)|do\s+(?:i|you)\s+(?:get|have|allow))\s+(?:on|for|with)\s+(?:the\s+)?([A-Za-z0-9&]{2,12})\s*[?.!]*\s*$"
-                         r"|^\s*(?:what(?:'s|\s+is)\s+)?([A-Za-z0-9&]{2,12})(?:'s)?\s+(?:max(?:imum)?|highest)\s+leverage\s*[?.!]*\s*$", re.I)
+_ML = r'([A-Za-z0-9&]{2,12}(?:[\s-]+\d{2,4})?)'     # a market: a ticker or one word of its name, with the number of a name ("nasdaq 100")
+MAXLEV_Q_RE = re.compile(r"^\s*(?:what(?:'s|\s+is)\s+(?:the\s+)?|how\s+much\s+is\s+(?:the\s+)?)?(?:max(?:imum)?|highest|most|top)\s+leverage\s+(?:on|for|of|with|i\s+can\s+(?:use|get)\s+on)\s+(?:the\s+)?" + _ML + r"(?:\s+(?:perps?|market))?\s*[?.!]*\s*$"
+                         r"|^\s*how\s+much\s+leverage\s+(?:can\s+i\s+(?:use|get|have)|is\s+(?:there|allowed)|do\s+(?:i|you)\s+(?:get|have|allow))\s+(?:on|for|with)\s+(?:the\s+)?" + _ML + r"\s*[?.!]*\s*$"
+                         r"|^\s*(?:what(?:'s|\s+is)\s+)?" + _ML + r"(?:'s)?\s+(?:max(?:imum)?|highest)\s+leverage\s*[?.!]*\s*$", re.I)
 EARN_ON_RE = re.compile(r"^\s*(?:how\s+much|what)\s+(?:(?:interest|yield|money)\s+)?(?:would|will|can|could|do|does)\s+.{0,40}?\b(?:earn|make|yield|pay\s+me)\b", re.I)
 
 
@@ -167,11 +168,13 @@ def deposit_then_trade(msg, address, history=None):
             return PERPWORDS.trade_tail_reply()
         return None
     head, trade = m.group('head').strip(' ,'), m.group('trade').strip(' ,.!')
-    if not CHAIN_PERPS.search(head) or not re.search(r'\b(?:deposit\w*|put|add|fund|top\s*up|move|send|into|to)\b', head, re.I) \
+    if not CHAIN_PERPS.search(NAME_SPAN_RE.sub(' ', head)) or not re.search(r'\b(?:deposit\w*|put|add|fund|top\s*up|move|send|into|to)\b', head, re.I) \
             or re.search(r'\b(?:long|short|close|borrow\w*)\b', head, re.I) or CHAIN_BOT.search(msg) or QUESTION_RE.search(msg):
         return None
     if BORROW_RE.search(msg) or re.search(r'\b(?:long|short)[\s-]+(?:term|run|haul|while|time)\b', trade, re.I):
         return None                                  # "…and borrow more usdc to add": the borrow answer says so (C8); "hold it long term" is no order
+    if ORDERSTEPS.steps_after(trade) and ORDERSTEPS.takes(msg):   # "…, long sui $10 and send 3 usdc to bob.sui": the send would be lost to
+        return None                                  # the order's next step; kivy/ordersteps.py keeps every part — only when it takes it (review 2026-11-28)
     accts = xw_accounts(address)
     ow = PERPWORDS.other_wallet(msg, [n for x in accts for n in list(x.get('n') or []) + (x.get('w') or '').lower().split()[:1]])
     if ow:                                           # "…from my other wallet": the connected wallet only (C8); with 2+ accounts connected
@@ -185,15 +188,24 @@ def deposit_then_trade(msg, address, history=None):
     side = re.search(r'\b(long|short)\b', order, re.I).group(1).lower()
     t2 = MKT_SPACE_RE.sub(lambda x: (x.group(1) + x.group(2)) if chart_symbol(x.group(1) + x.group(2)) else x.group(0), order)
     stop = TRADE_STOP | {'same', 'money', 'all', 'it', 'that', 'then', 'using', 'use', 'lev', 'times', 'on', 'x'}
-    syms = list(dict.fromkeys(chart_symbol(w) for w in TICKER_WORD_RE.findall(t2) if w.lower() not in stop and chart_symbol(w)))
-    if len(syms) > 1:                                # "…and long sol, pump is coming": which market? never the first word (QA 2026-11-17, RDR-V22)
+    sl = MKTSLOT.read(t2)                            # the order's market: its market slot only, a full name works there ("…and long
+    sym = MKTSLOT.sym_of(sl)                         # dogecoin 3x"); a ticker elsewhere is never borrowed (2026-11-26)
+    syms = list(dict.fromkeys(([sym] if sym else []) + [chart_symbol(w) for w in TICKER_WORD_RE.findall(t2) if w.lower() not in stop and chart_symbol(w)]))
+    if sym and len(syms) > 1:                        # "…and long sol, pump is coming": which market? never the first word (QA 2026-11-17, RDR-V22)
         return {'text': 'Which market should the order be on — %s? Say the request again with one market.' % ' or '.join(syms[:4])}
-    sym = syms[0] if syms else None
     if not sym:                                      # no market, or one Aftermath doesn't list: ask, keeping the request (C9)
         if not address:
             return {'text': K()['no_wallet']}
         word = next((w for w in TICKER_WORD_RE.findall(t2) if w.lower() not in stop | {'something', 'anything', 'whatever', 'one', 'this', 'coin', 'token',
-                                                                                      'trade', 'leveraged', 'leverage', 'maximum', 'highest', 'full'}), None)
+                                                                                      'trade', 'leveraged', 'leverage', 'maximum', 'highest', 'full'}
+                     and not chart_symbol(w)), None)   # a listed market is never called "not a market" (it said "DOGE isn't…" for "$doge")
+        ma = MARKETASK.which(t2, prefix=head + ' and ') if sl and sl['kind'] in ('ambiguous', 'currency') else None
+        if ma:                                       # "…and long spx 3x": which one (SPX6900 or the S&P 500), the request kept (2026-11-26)
+            return ma
+        if sl and sl['kind'] in ('unknown', 'coin'):  # the slot's whole word ("shiba inu"), and a near miss first ("dogecoins": DOGE?) (2026-11-26)
+            word = sl['word']
+            hit = MARKETASK.near(word) if sl['kind'] == 'unknown' else None
+            return PERPWORDS.no_market_reply(head, side, word, near=hit and (hit, t2[:sl['s']] + MARKETASK.plain(hit) + t2[sl['e']:], MARKETASK.named(hit)))
         return PERPWORDS.no_market_reply(head, side, word)
     if not address:
         return {'text': K()['no_wallet']}
@@ -201,7 +213,8 @@ def deposit_then_trade(msg, address, history=None):
         mx = float(perp_market(sym).get('max_lev') or 0)
     except Exception:
         mx = 0
-    ask = PERPWORDS.order_ask(t2, sym, mx)
+    ask = PERPWORDS.order_ask(MKTSLOT.blank(t2, sl), MARKETASK.plain(sym), mx)   # the name's own numbers are no size; "spx6900", never
+    # the ticker SPX, which would ask which one again once the deposit has landed (2026-11-26)
     if mx and (PERPWORDS.lev_of(ask) or 0) > mx + 1e-9:   # 500x on a 15x market: said before the deposit is signed (C8, #74)
         return PERPWORDS.lev_reply(sym, PERPWORDS.lev_of(ask), mx)
     size = AM.usd_first(t2)                          # never the limit price (round 2)
@@ -216,8 +229,9 @@ def deposit_then_trade(msg, address, history=None):
     ok = (w.get('type') == 'chain' and any((k or {}).get('op') == 'perps' for k in (w.get('spec') or {}).get('sinks') or [])) \
         or (w.get('type') == 'perpdep' and PERPWORDS.plain_deposit_head(head))   # a swap or withdrawal is never lost to the order reader (C7)
     if not ok:
-        if r and not w.get('type') in ('lend', 'swaplend', 'swap', 'withdraw', 'perpdep'):   # a question or a plain "can't" about the money step: say it, with the trade named
-            return dict(r, text=(r.get('text') or '') + ' Then say "%s" for the order.' % ask)
+        if r and not w.get('type') in ('lend', 'swaplend', 'swap', 'withdraw', 'perpdep', 'perpconfirm', 'chart'):
+            return dict(r, text=(r.get('text') or '') + ' Then say "%s" for the order.' % ask)   # a question or a plain "can't" about the money step:
+        # said, with the trade named — never an order card for it ("sell 20 sui for usdc, top up my perps and …" offered a SUI SHORT; 2026-11-28)
         return PERPWORDS.deposit_part_reply(sym, side, ask)
     if w.get('type') == 'perpdep' and usdc_head and float(hm.group(1)) > float(w.get('max') or 0) + 1e-9:
         return PERPWORDS.capped_reply(hm.group(1), w.get('max') or 0, ask)   # 999 USDC asked, 150 held: say it, no capped card (C8, #83)
@@ -229,15 +243,10 @@ def deposit_then_trade(msg, address, history=None):
         mark = float((perp_market(sym) or {}).get('price') or 0) if extras else None
     except Exception:
         mark = None
-    words = PERPWORDS.tpsl_words(extras, side, mark)
-    bad = PERPWORDS.tpsl_problem(*PERPWORDS.tpsl_numbers(extras, side, mark), side, mark) if words and mark else ''
-    if bad:                                          # wrong side of the price: said now, never carried to the order
-        say = PERPWORDS.tpsl_off_text(bad, sym, side)
-    elif words:                                      # the order that follows the deposit places it in its own approval (2026-11-15)
-        w['next'] = ask + ', ' + words
-        say = ' Your %s comes with that order, in the same approval.' % words.replace('stop loss', 'stop-loss').replace('take profit', 'take-profit')
-    else:
-        say, _ = PERPWORDS.extras_say(extras, sym, side, mark)
+    words, say = PERPWORDS.order_extras(extras, sym, side, mark)   # the one helper ordersteps uses too: a trailing stop is said, never
+    if words:                                        # a fixed stop-loss (review 2026-11-28); the order that follows the deposit places a
+        w['next'] = ask + ', ' + words               # stop-loss / take-profit in its own approval (2026-11-15)
+        say = ' Your %s comes with that order, in the same approval.' % words.replace('stop loss', 'stop-loss').replace('take profit', 'take-profit') + say
     r['text'] = (r.get('text') or '').rstrip() + ' When it has landed, your %s %s order comes up for its own approval.%s' % (sym, side, say)
     return r
 
@@ -245,12 +254,20 @@ def deposit_then_trade(msg, address, history=None):
 def wallet_wording(msg, address, history=None):
     """Requests that need the wallet (or the chat) to be read right (2026-11-13). A reply, {'_rewrite', '_say'?} or None."""
     low = msg.lower().strip()
-    if QUESTION_RE.search(msg) and not MAXLEV_Q_RE.match(msg) and not EARN_ON_RE.match(msg):
-        return None
+    mk = market_count(msg) or no_name(msg, history)  # "how many perps markets …" counted now; "show me the market": asked which (2026-11-25)
+    if mk:
+        return mk
+    if QUESTION_RE.search(msg) and not MAXLEV_Q_RE.match(msg) and not EARN_ON_RE.match(msg):   # a question: its own answers — but "could you long
+        return ORDERSTEPS.reply(msg, address, history) if ORDERSTEPS.takes(msg) else None   # sui $10 then lend 5 usdc on navi?" is a request (review 2026-11-28)
     # "max leverage on btc": the market's own limit, from Aftermath (the AI offered orders and never said the number)
     m = MAXLEV_Q_RE.match(msg)
     if m:
-        sym = chart_symbol(next(g for g in m.groups() if g))
+        g = next(g for g in m.groups() if g)
+        mq = MKTQ.read(g)                              # "max leverage on dogecoin": a full name from the one table, with the order rules (2026-11-27)
+        ma = MKTQ.ask(mq, lambda x: 'max leverage on %s' % x)
+        if ma:
+            return ma
+        sym = MKTQ.sym(mq) or chart_symbol(g)
         if sym:
             try:
                 mx = float(perp_market(sym).get('max_lev') or 0)
@@ -303,17 +320,18 @@ def wallet_wording(msg, address, history=None):
         a, b, tail = _pw_coin(m.group(1)), _pw_coin(m.group(2)), (m.group(3) or '')
         return {'text': 'One lend takes one coin, so these are two — each with its own card and approval. Which first?',
                 'widget': {'type': 'choose', 'options': [{'label': 'Lend %s' % disp(c), 'sub': 'its own card', 'ask': 'lend %s%s' % (c, tail)} for c in (a, b)]}}
-    dt = deposit_then_trade(msg, address, history)
-    if dt:
+    dt = deposit_then_trade(msg, address, history) or ORDERSTEPS.reply(msg, address, history)   # a lend / swap / send before or after
+    if dt:                                            # an order: both parts kept, the first said first (2026-11-27)
         return dt
     if not address:
         return None
     bm = LENDMOVES.better_market(msg, history, lend_io(address))   # "move all of it to a better market": which market? (to-fix 2026-11-10)
     if bm:
         return bm
-    li = FOLLOWUP.lend_it(msg, history, _pw_coin, _mk_of, lambda c: spendable(c, all_balances(address) or {}) * float(coin_px(c) or 0) >= 0.01)
+    li = FOLLOWUP.lend_it(msg, history, _pw_coin, _mk_of, lambda c: spendable(c, all_balances(address) or {}) * float(coin_px(c) or 0) >= 0.01,
+                          lambda: perps_free(address))
     if li:                                            # "lend it on suilend": the coin of the user's last turn, the card's slider (to-fix 2026-11-14)
-        return {'_rewrite': li}
+        return li if isinstance(li, dict) else {'_rewrite': li}   # a dict: perps or wallet? asked (2026-11-25)
     # "withdraw 0.2 usdc" with no market: one market -> its card at that amount; several -> ask which (the AI picked one silently)
     m = re.match(r'^\s*(?:withdraw|redeem|take\s+out|take\s+back|pull\s+out|cash\s+out|pull)\s+\$?(\d+(?:\.\d+)?)\s+(?:of\s+)?(?:my\s+)?usdc(?:\s+(?:back|out|please))?%s' % _PW_END, msg, re.I)
     if m:
@@ -424,4 +442,9 @@ from .chainreads import all_balances, ckey, dec  # noqa: E402
 from .lending import (  # noqa: E402
     LEND_MKTS, coin_px, lend_positions_rows, lend_rows_for, lend_token, lent_hint, spendable, withdraw_card)
 from .chains import CHAIN_BOT, CHAIN_PERPS  # noqa: E402
+from .hygiene import perps_free  # noqa: E402
+from .marketnames import market_count, no_name  # noqa: E402
+from . import marketslot as MKTSLOT, marketask as MARKETASK  # noqa: E402
 from .sends import xw_accounts  # noqa: E402
+from . import marketq as MKTQ  # noqa: E402
+from . import ordersteps as ORDERSTEPS  # noqa: E402

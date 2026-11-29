@@ -15,12 +15,12 @@ import { normalizeSuiAddress } from '@mysten/sui/utils';
 import { LENDING_MARKET_ID, LENDING_MARKET_TYPE } from '@suilend/sdk';
 import { readFileSync } from 'node:fs';
 import { AsyncLocalStorage } from 'node:async_hooks';
-// the chain connection: one provider list with failover (chain.ts: Chainstack -> Triton One -> Mysten -> Tatum, 2026-11-12)
+// the chain connection: one provider list with failover (chain.ts: Chainstack -> Triton One -> Mysten, 2026-11-12)
 import { grpc } from './chain.ts';
 // check 2's facts and the coin-type normaliser live in txfacts.ts: the chain gateway (gateway.ts) serves the same /tx-facts
 import { normType } from './txfacts.ts';
 // the builder's own fail-closed rules (fix package 3, 2026-11-15): typed failures, the perps event table, the object rule
-import { objectProblem, perpsEventProblem, type PerpsTable, routeError, ruleError } from './guard.ts';
+import { execErr, objectProblem, perpsEventProblem, type PerpsTable, protocolHalt, routeError, ruleError } from './guard.ts';
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════════════════
 // [S1] SETUP
@@ -137,7 +137,7 @@ export function takeLendFee(tx: Transaction, coin: any, base: bigint) {   // bas
 // [S3] ALLOWLIST + CALL RULES
 // kivy_pkgs.json packages, call rules and shared values (re-read every 30 s), the treasury address
 // ══════════════════════════════════════════════════════════════════════════════════════════════════════════════
-let _pkgs = { at: 0, set: new Set<string>(), calls: {} as any };
+let _pkgs = { at: 0, set: new Set<string>(), calls: {} as any, names: {} as Record<string, string> };
 // Kivy's package allowlist and call rules (kivy_pkgs.json "packages" + "calls", re-read every 30 s): the same file server.py and
 // the page enforce. No readable rules = {}: every appended call outside the framework list is then refused (fails closed).
 export function allowedPkgs(): Set<string> {
@@ -145,10 +145,20 @@ export function allowedPkgs(): Set<string> {
     try {
       const d = JSON.parse(readFileSync(process.env.KIVY_PKGS_TEST || PKGS_LIVE, 'utf8'));   // KIVY_PKGS_TEST: tests only
       const calls = d.calls && typeof d.calls === 'object' && d.calls.steps && typeof d.calls.steps === 'object' ? d.calls : {};
-      _pkgs = { at: Date.now(), set: new Set((d.packages as string[]).map((x) => normalizeSuiAddress(x))), calls };
-    } catch { _pkgs = { at: Date.now(), set: new Set(), calls: {} }; }
+      const names = Object.fromEntries(Object.entries(d.names && typeof d.names === 'object' ? d.names : {}).map(([k, v]) => [normalizeSuiAddress(k), String(v)]));
+      _pkgs = { at: Date.now(), set: new Set((d.packages as string[]).map((x) => normalizeSuiAddress(x))), calls, names };
+    } catch { _pkgs = { at: Date.now(), set: new Set(), calls: {}, names: {} }; }
   }
   return _pkgs.set;
+}
+// A listed program's protocol, by the first words of its allowlist note (kivy_pkgs.json "names"; the server's kivy/lineage.py reads
+// them the same way): what a failed version check is said about (2026-11-26). null: not listed, or not one of these protocols.
+const PROTO_NOTES: [string, string][] = [['NAVI ', 'navi'], ['Suilend ', 'suilend'], ['Aftermath perps', 'aftermath']];
+export function protoOf(pkg: string): string | null {
+  let p: string; try { p = normalizeSuiAddress(pkg); } catch { return null; }
+  if (!allowedPkgs().has(p)) return null;
+  const note = _pkgs.names[p] ?? '';
+  return PROTO_NOTES.find(([pre]) => note.startsWith(pre))?.[1] ?? null;
 }
 
 // ── call rules (the owner "Go" 2026-11-13, after a defensive review found every check looked only at WHICH PACKAGES a transaction
@@ -269,11 +279,59 @@ async function currentEpoch(): Promise<number | null> {
   }
   return EPOCH.n != null && Date.now() - EPOCH.at < 12 * 3600_000 ? EPOCH.n : null;   // a value older than half an epoch could already be stale
 }
+// A failed test run inside a protocol's version check or one of NAVI's stops becomes a typed failure the server words (kivy/paused.py,
+// 2026-11-26): a version check -> {upgrade: protocol, stage: 'updating'}; a NAVI pause -> {paused: market, ops, op}; NAVI's withdrawal
+// limit -> {limit: market, op}; a wallet NAVI restricted -> {restricted: market, op}. The market and the operation are read from the
+// failing step by navi.ts (HALT.marketOf), and a pause's other operations from its switches read again (HALT.again); a pause the
+// reading doesn't show yet is handed back to it (HALT.met): core.ts can't import navi.ts. Anything else is thrown as it was.
+// HALT.suilendPkg: the Suilend program the Suilend SDK calls right now (suilend.ts slPkg) — see haltProto below.
+const OPS_IN_ORDER = ['deposit', 'withdraw', 'claim'];
+export const HALT = { marketOf: async (_tx: Transaction, _i: number): Promise<{ key: string; op: string | null; vault: boolean } | null> => null,
+                      again: async (_key: string): Promise<string[] | null> => null,
+                      met: (_key: string, _ops: string[], _at: number): void => {},
+                      suilendPkg: (): string => '' };
+// Whose program a failed test run aborted in, for its WORDS only: a listed program's protocol (protoOf), or Suilend for the program the
+// Suilend SDK resolved to call, listed or not. The SDK takes that program from Suilend's own UpgradeCap — the newest version, which
+// Suilend publishes before it moves its markets to it — so from the minute Suilend publishes, every Suilend build calls a version Kivy
+// has not listed yet, and that version's own version check refuses it (abort 1 in its lending_market) until Suilend moves its markets
+// (v26: published 2026-11-06, first used 4 days later; review 2026-11-27). Never a reason to call anything: the allowlist decides that.
+export function haltProto(pkg: string): string | null {
+  const p = protoOf(pkg);
+  if (p) return p;
+  try { const s = HALT.suilendPkg(); return s && normalizeSuiAddress(s) === normalizeSuiAddress(pkg) ? 'suilend' : null; } catch { return null; }
+}
+export async function halted(e: any, tx: Transaction): Promise<any> {   // (exported for tests/test_pauseops_20261126.mts)
+  const h = protocolHalt(e, haltProto);
+  if (!h || e == null || typeof e !== 'object') return e;
+  if (h.kind === 'version') return Object.assign(e, { upgrade: h.proto, stage: 'updating' });
+  const t0 = Date.now(), i = execErr(e)?.command;
+  const at = i != null ? await HALT.marketOf(tx, i).catch(() => null) : null;
+  if (!at) return e;
+  if (h.kind !== 'paused') return at.op ? Object.assign(e, { [h.kind]: at.key, op: at.op }) : e;
+  if (h.whole) {
+    const ops = at.vault ? ['deposit', 'withdraw'] : OPS_IN_ORDER;
+    HALT.met(at.key, ops, t0);                                          // the next builds are refused before their test run
+    return Object.assign(e, { paused: at.key, ops, ...(at.op ? { op: at.op } : {}) });
+  }
+  if (!at.op) return e;                                                 // one operation stopped, but the step says none: never a guess
+  // when_operation_not_paused stops an operation for its own flag OR the market's whole switch (v27), and a vault's other held markets
+  // may stop more: the abort names one stopped operation, not which others are. The switches are read again at once; when that reading
+  // can't be had, or has not caught up, only the refused operation is sure, and seen: 'test run' says so (the server then claims nothing
+  // about the others — review 2026-11-26: a deposit refused during a whole-market pause was told "withdrawals still work"). The refused
+  // operation then counts in the builder's reading too (HALT.met): a withdrawal refused this way stops deposits there at once, as its
+  // sentence says, even while NAVI's switches can't be read (the chain's test run doesn't refuse those deposits)
+  const now = await HALT.again(at.key).catch(() => null);
+  if (now?.includes(at.op)) return Object.assign(e, { paused: at.key, ops: now, op: at.op });
+  HALT.met(at.key, [at.op], t0);
+  return Object.assign(e, { paused: at.key, ops: OPS_IN_ORDER.filter((o) => o === at.op || now?.includes(o)), op: at.op, seen: 'test run' });
+}
 // dry-runs a built transaction on Sui (chain.ts gRPC) and throws if it would fail; then sets the gas budget and checks the
 // wallet has the SUI for it, and bounds how long the signed bytes stay valid. Every builder calls this before handing a
 // transaction back. Returns the size in bytes.
 export async function simulate(tx: Transaction) {
-  const bytes = await tx.build({ client: grpc as any });
+  let bytes: Uint8Array;
+  try { bytes = await tx.build({ client: grpc as any }); }                // the build's own dry run can fail first (resolution)
+  catch (e: any) { throw await halted(e, tx); }
   const d0: any = (tx as any).getData?.();
   const pp = perpsPkgs();
   const perps = (d0?.commands ?? []).some((c: any) => c.MoveCall && pp.includes(normalizeSuiAddress(c.MoveCall.package)));
@@ -284,8 +342,8 @@ export async function simulate(tx: Transaction) {
   const st = t?.effects?.status ?? t?.status;
   if (!st) throw new Error('simulation returned no result');
   // the failed step travels with the error (guard.ts execErr): routed() reads it, not the text (review scan B4, 2026-11-15)
-  if (st.success === false) throw Object.assign(new Error('simulation failed: ' + JSON.stringify(st.error ?? st, (_k, v) => typeof v === 'bigint' ? v.toString() : v).slice(0, 300)),
-                                                  st.error && typeof st.error === 'object' ? { executionError: st.error } : {});
+  if (st.success === false) throw await halted(Object.assign(new Error('simulation failed: ' + JSON.stringify(st.error ?? st, (_k, v) => typeof v === 'bigint' ? v.toString() : v).slice(0, 300)),
+                                                  st.error && typeof st.error === 'object' ? { executionError: st.error } : {}), tx);
   routeOnlyCheck(t, (tx as any).getData?.());
   ownRules(tx, t, d0, perps);
   // gas budget: Sui needs the NET cost (computation + storage - refund) to fit. The library's own budget left only

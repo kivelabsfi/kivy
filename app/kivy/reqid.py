@@ -5,6 +5,7 @@ id finds a request's whole trail in the journals of kivy-site and kivy-lend and 
 - Every 'kivy …' line the request prints ends with " [req <id>]" (install_log_tag, the running service only). The tag goes at
   the END of the line: the watchdog matches line STARTS (kivy/events.py), so no alert changes.
 - The builder gets it in the X-Kivy-Request header (kivy/upstream.py lend_cli / lend_post) and ends its own lines with it.
+- Work a request hands to a thread of its own (the balance answers' rewards read, kivy/chainreads.py) takes it along (adopt).
 - The ledger keeps it beside the plan (plans.rid) and the check 2 record (checks.rid, from the /api/tx/log request).
 - The answer carries it as the X-Kivy-Request header (no-store answers only), for curl and the browser's network tab.
 Never shown to users, never taken from the request (a visitor can't put text into the logs this way).
@@ -36,6 +37,11 @@ def end():
 
 def current():
     return getattr(_T, 'rid', None)
+
+
+def adopt(rid):
+    """Work a request hands to a thread of its own (the balance answers' rewards read) carries the request's id there too."""
+    _T.rid = rid
 
 
 def headers():

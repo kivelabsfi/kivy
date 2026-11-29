@@ -13,11 +13,12 @@ import threading
 import time
 import urllib.request
 from . import amounts as AM
+from . import ordersize as ORDERSIZE
 from . import perpacct as PERPACCT
 from . import perpwords as PERPWORDS
 from .config import K, SPOT_NAME, disp, ui_cap
 from .patterns import (
-    MKT_SPACE_RE, PERP_DEP_RE, PERP_RE, PERP_WD_RE, TICKER_WORD_RE, TRADE_LEV_RE, TRADE_PX_RE, TRADE_SIZE_RE,
+    ADDR_NAME_RE, MKT_SPACE_RE, NAME_SPAN_RE, PERP_DEP_RE, PERP_RE, PERP_WD_RE, TICKER_WORD_RE, TRADE_LEV_RE, TRADE_PX_RE, TRADE_SIZE_RE,
     _PERP)
 from .upstream import lend_cli
 
@@ -29,9 +30,8 @@ _MK = {'t': 0, 'v': {}}
 _CANDLES = {}
 TF_SPAN = {'1m': 6 * 3600, '15m': 3 * 86400, '30m': 6 * 86400, '1h': 12 * 86400, '4h': 50 * 86400,
            '1d': 300 * 86400, '3d': 365 * 86400, '1w': 365 * 86400}   # Aftermath: no 5m; history starts 2026-08-17, too-long ranges error
-CHART_ALIASES = {'XBTC': 'BTC', 'GOLD': 'XAUT', 'XAU': 'XAUT', 'SILVER': 'XAG', 'OIL': 'WTI', 'SP500': 'US500', 'S&P': 'US500', 'SPX': 'SPX',
-                 'NASDAQ': 'US100', 'NDX': 'US100', 'APPLE': 'AAPL', 'TESLA': 'TSLA', 'NVIDIA': 'NVDA', 'GOOGLE': 'GOOGL', 'BITCOIN': 'BTC',
-                 'ETHEREUM': 'ETH', 'SOLANA': 'SOL', 'XBTC': 'BTC'}
+# CHART_ALIASES (the market names chart_symbol reads on any word: gold, nasdaq, bitcoin …) comes from the one name table,
+# kivy/marketnames.py, imported at the end of this module (2026-11-26: two lists had drifted 76 names apart).
 
 
 # {SYMBOL: market object id} for every Aftermath perps market (cached 1 h); the key every perps call starts from.
@@ -49,14 +49,16 @@ def af_markets():
 
 # Aftermath only tags Crypto / TradFi; Kivy splits TradFi so it's easier to browse
 TRADFI_GROUPS = {'Indexes': {'US500', 'US100', 'JP225', 'KR200', 'INDIA50'},
-                 'Commodities': {'XAUT', 'XAG', 'WTI', 'BRENT'},
-                 'FX': {'USDKRW', 'USDBRL'}}
+                 'Commodities': {'XAUT', 'XAG', 'WTI', 'BRENT'}}
+FX_RE = re.compile(r'(?:USD|EUR|GBP|AUD)[A-Z]{3}|[A-Z]{3}USD')   # a currency pair, whatever is listed next (USDJPY sat under Stocks, 2026-11-25)
 
 
 # The picker's tab for a market: Crypto, Stocks, Indexes, Commodities or FX.
 def market_group(sym, category):
     if category != 'TradFi':
         return category
+    if FX_RE.fullmatch(sym):
+        return 'FX'
     for g, members in TRADFI_GROUPS.items():
         if sym in members:
             return g
@@ -178,12 +180,15 @@ CHART_RE = re.compile(r'^\s*(?:show\s+(?:me\s+)?(?:the\s+|a\s+)?)?(?:live\s+)?(?
 # The wallet's Aftermath perps account via builder.ts 'perp-account' (has one? free collateral; every account found, the blocked
 # ones, whether the user must pick), for the account this request names (kivy/perpacct.py); cached 15 s. Inside a chat answer an
 # answer that says "pick one" raises PERPACCT.Choose, which the chat turns into the choice card (BLD-V1, 2026-11-17).
+# fresh=False (callers this 15 s copy already suits: the wallet panel, summaries, advice, "has an account?" checks) asks it as a
+# display read, so the builder may share a lookup still running or under 3 s old (load easing item 8b); fresh=True (cards that
+# size money: withdraw all, "all my perps margin", the deposit ask) always gets a lookup of its own.
 def perp_account(addr, fresh=False):
     pick = PERPACCT.current()
     hit = _PERP.get(addr)
     if hit and not fresh and time.time() - hit[0] < 15 and len(hit) > 2 and hit[2] == pick:
         return PERPACCT.need(hit[1])
-    v = lend_cli('perp-account', addr)
+    v = lend_cli('perp-account', addr) if fresh else lend_cli('perp-account', addr, 'display')
     _PERP[addr] = (time.time(), v, pick)
     return PERPACCT.need(v)
 
@@ -413,8 +418,12 @@ def deposit_ask(address, need=None, order=None):
 
 
 def perp_confirm(address, w):
-    """A typed / asked-for order with every detail known -> a short confirmation card (the full panel stays one tap away)."""
+    """A typed / asked-for order with every detail known -> a short confirmation card (the full panel stays one tap away). Both name
+    the market in words ("DOGE (Dogecoin)", 2026-11-26), so a misread market shows before signing."""
     t = (w or {}).get('trade') or {}
+    nm = market_words((w or {}).get('symbol'))
+    if nm:
+        w['market_name'] = nm
     if not address or not (t.get('usd') or 0) >= 1 or not t.get('lev'):
         return w
     try:
@@ -426,7 +435,7 @@ def perp_confirm(address, w):
         return w
     PERPACCT.need(pv)
     ref = float(t.get('price') or 0) if t.get('type') == 'limit' else float(pv.get('mark') or 0)
-    return {'type': 'perpconfirm', 'symbol': w['symbol'], 'image': w.get('image'), 'side': int(t.get('side') or 0),
+    return {'type': 'perpconfirm', 'symbol': w['symbol'], 'market_name': nm, 'image': w.get('image'), 'side': int(t.get('side') or 0),
             'usd': float(t['usd']), 'lev': float(t['lev']), 'otype': t.get('type') or 'market', 'price': ref,
             'base': (float(t['usd']) / ref) if ref else pv.get('base'), 'margin': pv.get('margin'), 'liq': pv.get('liquidation_price'),
             'fee': pv.get('fee_usd'), 'taker_pct': pv.get('fee_pct'), 'maker_pct': pv.get('maker_fee_pct'), 'max_lev': pv.get('max_lev'),
@@ -476,18 +485,20 @@ def parse_trade(msg):
     px = TRADE_PX_RE.search(t)
     # "US 500", "JP 225": a market name written with a space (2026-10-22)
     t = re.sub(r'\b([a-z]{2,4})\s+(\d{2,4})\b', lambda m: (m.group(1) + m.group(2)) if chart_symbol(m.group(1) + m.group(2)) else m.group(0), t)
-    coin = None
-    for w in re.findall(r'[a-z&][a-z0-9&]{1,9}', t):   # tickers with digits too: US500, JP225 (the owner's tests 2026-10-22)
-        if w not in TRADE_STOP and chart_symbol(w):
-            coin = w
-            break
+    # the market: from the order's market slot only (2026-11-26) — a full name there works ("long dogecoin $10"), and a ticker
+    # elsewhere in the sentence is never borrowed ("based on the data, short dogecoin $10" was a DATA short); tickers with digits too
+    sl = MKTSLOT.read(t)
+    sym = MKTSLOT.sym_of(sl)
+    coin = sl['word'] if sym else None
     # an amount written right before a ticker that has digits ("long 1 us500", "short 2 jp225") — read before the ticker is blanked
     qd = re.search(r'(?<![$\d.])(\d+(?:\.\d+)?)\s*%s\b' % re.escape(coin), t) if coin else None
-    idx = re.sub(r'\D', '', chart_symbol(coin) or '') if coin else ''
+    idx = re.sub(r'\D', '', sym or '') if coin else ''
     named = bool(idx) and re.search(r'\b%s\s+%s\b' % (re.escape(coin), idx), t)   # "nasdaq 100 $5": the 100 is the index's name, not the size
     if named:
         t = re.sub(r'\b%s\s+%s\b' % (re.escape(coin), idx), ' ' * (len(coin) + 1 + len(idx)), t)
+    inname = False                                      # the size read was a number of the market's name ("long nasdaq-100 usdc 2x")
     if coin and (re.search(r'\d', coin) or named):     # "jp225 $5": the ticker's digits are not a size or a price
+        inname = bool(size) and any(size.group(g) in re.findall(r'\d+(?:\.\d+)?', coin) for g in (1, 2, 3) if size.group(g))
         t = re.sub(r'\b%s\b' % re.escape(coin), ' ' * len(coin), t)
         lev = TRADE_LEV_RE.search(t)
         size = TRADE_SIZE_RE.search(t)
@@ -505,21 +516,26 @@ def parse_trade(msg):
             bm = re.search(r'(?<![$\d.\w])(0?\.\d+)(?![\d.]*\s*(?:x\b|\$|usd|usdc|dollars?|%))', t)
             unit_less = bm.group(1) if bm else None
         try:
-            mpx = float(perp_market(chart_symbol(coin)).get('price') or 0)
+            mpx = float(perp_market(sym).get('price') or 0)
         except Exception:
             mpx = 0
         if unit_less and float(unit_less) < 1 and mpx and float(unit_less) * mpx >= 1:
             qty, size = float(unit_less), None
-    if not coin or not (size or mg or allm or qty or liq):
+    if not coin or not (size or mg or allm or qty or liq or inname):
         return None
     usd = float(next(g for g in size.groups() if g)) if size else 0
+    # the size as the ONE amount reader reads it in the text read here (2026-11-26): "short nasdaq-100 $4 2x" was a $100 order, "long
+    # eth 3 $10" a $3 one; none it can read and nothing else to size the order by (margin, an amount, a liquidation price) -> ask how big
+    said = ORDERSIZE.checked(t, usd, next((size.start(g) for g in range(1, 4) if size.group(g)), None) if size else None, sl)
+    ask = (said is None or (inname and not size)) and not (mg or allm or qty or liq)
     price = float(pxw.group(1)) if pxw else (float(px.group(1)) if px else 0)
-    if price and abs(price - usd) < 1e-12 and not re.search(r'limit|@|when it', t):
-        price = 0                                       # 'at 1$' was the size, not a price
-    side = 'short' if sm.group(1) in ('short', 'sell') else 'long'
-    return {'side': side, 'word': sm.group(1), 'coin': coin, 'sym': chart_symbol(coin), 'usd': usd,
+    if price and said and abs(price - said) < 1e-12 and not re.search(r'limit|@|when it', t):
+        price = 0                                       # 'at 1$' was the size, not a price (never when the size is another amount:
+    word = sl['side']                                   # "short sol 3x at $250 with $20" is a limit at 250 for $20)
+    side = 'short' if word in ('short', 'sell') else 'long'   # the slot's side word: "i'm short on cash, long btc $10" is a long
+    return {'side': side, 'word': word, 'coin': coin if chart_symbol(coin) == sym else sym.lower(), 'sym': sym, 'usd': said or 0,
             'lev': float(lev.group(1)) if lev else 0, 'price': price, 'margin': float(next(g for g in mg.groups() if g)) if mg else (-1 if allm and not size else 0),
-            'qty': qty, 'liq': liq}
+            'qty': qty, 'liq': liq, **({'size_ask': True} if ask else {})}
 
 
 # Perps scenarios (reviewers, 2026-10-20): automation, managing open positions, loose margin words, leverage limits
@@ -532,6 +548,37 @@ PERP_WD_LOOSE = re.compile(r'^\s*(?:withdraw|take|pull|remove|move|get|cash\s+ou
                            r'(?!.*\b(?:into|to|in)\s+(?:my\s+|the\s+)?(?:aftermath\s+)?(?:perps?|margin|collateral|aftermath)\b).*\b(?:perps?|margin|aftermath)\b', re.I)
 PERP_DEP_LOOSE = re.compile(r'^\s*(?:deposit|add|fund|top\s*up|put|move)\b(?!.*\b(?:suilend|navi|lend\w*|withdraw|then|and|swap|including|plus)\b)(?:.*\b(?:into|to|in)\s+(?:my\s+)?(?:aftermath\s+)?(?:perps?|margin)\b'
                             r'|\s+(?:\d+(?:\.\d+)?|all|half|max|some)?\s*(?:usdc\s+)?(?:of\s+)?(?:more\s+)?(?:margin|collateral)\s*[?.!]*\s*$)', re.I)
+# words of a loose perps request that mean the whole amount: "get my money out of perps" (the lending reader's own list for "… out of
+# navi"), "whatever is free", "the rest"; into perps only "everything" / "the rest" said with "to / into perps" ("put everything in perps
+# to earn" can mean the money already there). The loose patterns also catch requests that move no money ("get perps alerts", "pull up
+# perps page"), so a request with no amount keeps the slider at 0, the question: never all by default.
+_WHOLE_RE = re.compile(r"\b(?:everything|the\s+rest|rest\s+of\s+(?:it|my\s+\w+)|remaining|remainder|what(?:'s|\s+is)\s+left|whatever(?:\s+\w+)?\s+(?:is\s+)?(?:left|free))\b"
+                       r"|\b(?:get|take|pull|cash)\s+(?:all\s+)?my\s+(?:money|funds|coins)\s+(?:out\s+of|off|back\s+from)\b", re.I)
+_WHOLE_IN = re.compile(r"\b(?:everything|the\s+rest)\b", re.I)
+_INTO_PERPS = re.compile(r"\b(?:to|into|onto)\s+(?:my\s+|the\s+)?(?:aftermath\s+)?(?:perps?|perpetuals?|futures|margin)\b|^\s*(?:top\s*up|fund)\b", re.I)
+_EARN = re.compile(r"\bto\s+earn\b|\bfor\s+(?:the\s+)?(?:best\s+)?(?:yield|apy|apr|interest|returns?)\b", re.I)   # "dump everything in perps to earn": unclear
+_OWN = re.compile(r"\s*(?:[,;]|\.(?=\s|$)|\bbut\b|\band\b|\bthen\b|\bwhile\b)\s*", re.I)
+
+
+def _whole(pat, msg):
+    """A whole-amount word in the move's own clause (the first), never one that says what stays: "withdraw from perps but leave the
+    rest", "…, the remaining stays", "withdraw from perps leaving the rest" read the rest as all of it (review 2026-11-27)."""
+    own = _OWN.split(msg, 1)[0]
+    return any(not re.search(r'\b(?:leave|leaving|keep|keeping)\b', own[:m.start()], re.I)
+               and not re.match(r'\s+(?:stays?|remains?|is\s+left)\b', own[m.end():], re.I) for m in pat.finditer(own))
+
+
+def loose_amount(msg, into=False):
+    """The amount a loose perps request carries into "withdraw X from perps" / "deposit X to perps" (into=True) (widget_reply_raw): a
+    number, a share or all / max / half / everything as typed (as before), "all" for other words that mean the whole amount, else ''
+    (the slider starts at 0). "move everything to perps account #N" started at 0 once its account words were cut: only all / max /
+    half were read (2026-11-27). A request that names a recipient is not a plain move: only what was read before."""
+    am = AM.first_or_word(msg, ('all', 'max', 'half') if into else ('all', 'max', 'half', 'everything'))   # never a count, a date or an account number
+    if am or AM.unread(msg) or AM.share_word(msg) is not None or AM.frac(msg) is not None or re.search(AM.RCPT, msg, re.I):
+        return am or ''                               # "most of my money", "a third of it": not all of it
+    if into:                                          # (the casual verbs are "deposit … into perps" by now: "to earn" is read here)
+        return 'all' if _whole(_WHOLE_IN, msg) and _INTO_PERPS.search(msg) and not _EARN.search(msg) else ''
+    return 'all' if _whole(_WHOLE_RE, msg) else ''
 
 
 # "close X, then <next step>" (2026-11-11: "close perps position then withdraw USDC out" closed it and dropped the withdraw;
@@ -598,10 +645,357 @@ def close_next(rest, sym=''):
     return say, ask
 
 
+# a position asked about by its market: "my dogecoin position", "show my doge long", "how is my gold position" (2026-11-27)
+POS_ONE_RE = re.compile(r"^\s*(?:(?:show|see|check|view|how(?:'s|\s+is|\s+are)|what(?:'s|\s+is|\s+about))\s+(?:me\s+)?)?my\s+(?:open\s+)?(?P<w>.+?)\s+"
+                        r"(?:perps?\s+)?(?:positions?|longs?|shorts?|trades?)(?:\s+(?:doing|going|now|today))?\s*[?.!]*\s*$", re.I)
+MANAGE_OWN = TRADE_STOP | {'close', 'cancel', 'all', 'half', 'position', 'positions', 'orders', 'everything', 'flip', 'stop', 'loss', 'take', 'profit',
+                           'existing', 'now', 'but', 'leave', 'any', 'reverse', 'reduce', 'tp', 'sl', 'trailing', 'third', 'quarter', 'out', 'trade',
+                           'trades', 'on', 'it', 'by', 'percent', 'from', 'off', 'set', 'add', 'place', 'update', 'change', 'adjust', 'remove', 'raise',
+                           'lower', 'move', 'level', 'when', 'if', 'hits', 'reaches', 'one', 'ones'}
+
+
+def position_view(msg, address):
+    """"my dogecoin position": the positions card, said for that market (it went to the AI). A market Kivy also lends or swaps
+    (SUI, BTC, ETH …) is left to the rest of the chat as before: "my sui position" may mean the lent SUI. None when it is not that."""
+    m = POS_ONE_RE.match(msg or '')
+    if not m:
+        return None
+    mq = MKTQ.read(m.group('w'), strict=True)        # the one name table, with the order rules ("my net position" names no market)
+    ma = MKTQ.ask(mq, lambda x: 'my %s position' % x)
+    sym = MKTQ.sym(mq)
+    if not ma and (not sym or ckey(sym) or ckey(m.group('w'))):
+        return None
+    if ma:
+        return ma
+    if not address:
+        return {'text': K()['no_wallet']}
+    perp_account(address)                            # several accounts, or one with orders on it: the choice card first (BLD-V1)
+    r = PERPACCT.need(lend_cli('perp-positions', address))
+    if not r.get('has'):
+        return {'text': PERPACCT.blocked_text(r) or 'You have no Aftermath perps account yet, so no %s position.' % sym}
+    pos = r.get('positions') or []
+    mine = [p for p in pos if p['symbol'] == sym]
+    if not mine:
+        syms = sorted({p['symbol'] for p in pos})
+        return {'text': 'You have no open %s position.%s' % (sym, (' Open: ' + ', '.join(syms) + '.') if syms else ''), 'widget': {'type': 'perppos', **r}}
+    return {'text': 'Your %s %s, with the rest of your perps positions.' % (sym, ' and '.join(sorted({p['side'] for p in mine}))), 'widget': {'type': 'perppos', **r}}
+
+
+# a close that keeps some positions open or waits for a price: read as one close of the market named, it closed the position the user
+# wanted to keep ("close everything but my dogecoin") or closed at once ("close my dogecoin position if it hits 0.5") (review 2026-11-28)
+# keep words: a position kept open whatever the close names before them ("close everything except doge"), the usual typos too
+CLOSE_KEEP_RE = re.compile(r"\b(?:except(?:ing)?(?:\s+for)?|exccept|exceptt|excpt|exept|excpet|exepct|ecxept|excluding|exclude|besides|other\s+th[ae]n|"
+                           r"othr\s+than|apart\s+from|aside\s+from|save\s+for|not\s+including)\b|\bexcl\b\.?|\b(?:all|everything|every\s+(?:position|trade|one)s?)\s+but\b", re.I)
+# words that keep a position only when the close is aimed at everything, names no market before them, and a market follows them ("close
+# everything but doge", "close all, leave my sui open"; never "close my eth long but eth looks weak" — that closes the ETH long — or "but
+# do it quickly"), and everyday words or typos that mean "except" there ("expect", "accept", "save", "bar", "minus", "aside")
+CLOSE_BUT_RE = re.compile(r"\b(?:but|bt|not|keep(?:ing)?|leav(?:e|ing)|without|expect|accept|minus|save|bar|aside|apart|beside|isn'?t|aren'?t)\b", re.I)
+# the typo and everyday words keep only right after what the close aims at ("close everything expect doge", "close all minus eth",
+# "close everything that isn't doge"), never in a remark ("close everything, i expect a pump": PUMP is a market)
+CLOSE_TYPO_AT = {'expect': 'all', 'accept': 'all', 'minus': 'all', 'save': 'all', 'bar': 'all', 'aside': 'all', 'apart': 'all', 'beside': 'all',
+                 'bt': 'all', "isn't": 'that', 'isnt': 'that', "aren't": 'that', 'arent': 'that'}
+CLOSE_AT_RE = {'all': re.compile(r"\b(?:everything|all|every\s*(?:thing|one|position|trade)s?|positions|trades|longs|shorts|them)[\s,]*$", re.I),
+               'that': re.compile(r"\b(?:that|which|what)\s*$", re.I)}
+# a market said before its keep word: "close everything, doge stays", "…, doge excluded"
+CLOSE_STAYS_RE = re.compile(r"[,;:]\s*(?P<k>[^,;:]+?)\s+(?:stays?|remains?|(?:is\s+|being\s+)?excluded|(?:can|should|will|must)\s+stay)(?:\s+open)?\s*[.!]*\s*$", re.I)
+# a close aimed at everything, in the words right after its verb ("close everything / all / every position / my positions / all my
+# shorts", "a stop loss on everything"), never "close half my doge, not all of it"
+CLOSE_ALL_RE = re.compile(r"\b(?:close|reduce|on)\s+(?:out\s+)?(?:it\s+)?(?:(?:all\s+(?:of\s+)?)?(?:my|the|your)\s+)?"
+                          r"(?:everything|all|every\s*(?:thing|one|position|trade)s?|positions|trades|longs|shorts|them)\b", re.I)
+# where the kept markets end: the end of a sentence, a dash, "then", or a money step or an order after "and" / "," — the step stays next
+_KEEP_VERBS = (r'lend|swap|send|deposit|put|park|withdraw|take|cash|move|pull|get|bring|transfer|convert|stake|buy|sell|open|go|use|reopen|'
+               r're-open|pay|give|tip|claim|supply|long|short|close')
+# — and a money step or a recipient right after the kept markets, whatever joins them ("keep doge plus swap the usdc to sui", "keep doge &
+# send it to alice.sui", "…, next lend …", "… so i can lend …", "… and bob.sui gets 5 usdc": the step was read as a kept market, or the
+# keep was dropped and everything closed; review 2026-11-28)
+_STEP_VERBS = (r'(?:lend|send|deposit|withdraw|redeem|claim|park|pull|buy|sell|chuck|convert|transfer|pay|bridge)(?:ing)?|swapp?(?:ing)?|'
+               r'giv(?:e|ing)|tipp?(?:ing)?|(?:un)?stak(?:e|ing)|mov(?:e|ing)|putt?(?:ing)?|suppl(?:y|ying)|exchang(?:e|ing)|cash(?:ing)?\s+out')
+# a step said with its -ing form, said as a request when it becomes the next step ("lending the usdc on navi" -> "lend the usdc on navi")
+_GERUND = {'swapping': 'swap', 'giving': 'give', 'tipping': 'tip', 'staking': 'stake', 'unstaking': 'unstake', 'moving': 'move', 'putting': 'put',
+           'supplying': 'supply', 'exchanging': 'exchange', 'cashing': 'cash'}
+_STEP_AT = r'(?=(?:%s)\b|%s)' % (_STEP_VERBS, NAME_SPAN_RE.pattern)
+CLOSE_KEEP_END = re.compile(r"\s*(?:[;.!?](?=\s|$)|\s[-–—]\s|,?\s*(?:\band\s+)?(?:then|after\s+that|afterwards)\b|,?\s*\band\b(?=\s+(?:%s)\b)|,(?=\s*(?:%s)\b)"
+                            r"|[\s,]*(?:(?:\b(?:and|plus|next|later|also|as\s+well\s+as|(?:along|together)\s+with|while|so(?:\s+that)?(?:\s+(?:i|we|you)\s+(?:can|could|may))?)\b|[&+])[\s,]*)?(?<![\w.@-])%s)\s*"
+                            % (_KEEP_VERBS, _KEEP_VERBS, _STEP_AT), re.I)
+# money or orders kept where they are, never a position ("close all, leave the usdc in perps", "…, keep 10 usdc in perps": the money stays
+# in the perps account, an amount is never a position; "…, but leave my unfilled limit orders alone": orders are no position)
+KEEP_MONEY_RE = re.compile(r"\s*(?:all\s+)?(?:(?:the|my|your)\s+)?(?:(?:usdc|money|margin|funds?|cash|proceeds|collateral|profits?|gains?|balance|dollars?)\b"
+                           r"|(?:us)?\$\s*\d|\d[\d,]*(?:\.\d+)?\s*(?:k\s+)?(?:\$|usd\b|usdc\b|dollars?\b|bucks\b)"
+                           r"|(?:(?:unfilled|open|pending|limit|resting|working|buy|sell|stop|tp|sl|tp/sl|take[\s-]*profit|stop[\s-]*loss|existing)\s+)*orders?\b)", re.I)
+# the side a close names, from the position's own words only (review 2026-11-28: "close my position, i'm short on time" closed the ETH
+# short, "… it's taking too long" the SUI long): after my / the / your / all / every / close (+ a market), after and / or with a market
+# ("close my sui short and eth long"), or right before "position(s) / trade(s)" — never a long / short in a remark
+CLOSE_SIDE_RE = re.compile(r"\b(?P<d>my|the|your|our|all|every|both|these|those|close|reduce|and|or|plus|nor)\s+(?:(?:of\s+)?(?:my|the|your)\s+)?"
+                           r"(?:(?P<m>(?!(?:all|my|the|your|our|every|both|of|out|half|quarter|third|some|most|it|them|a|an|everything|positions?|trades?)\b)"
+                           r"[a-z0-9&$.-]+(?:\s+\d{2,4})?)\s+)?(?P<sd>longs?|shorts?)\b(?=(?P<nx>\s*(?:[^\w\s]|$)|\s+[\w$&.'-]+)?)"
+                           r"|\b(?P<sd2>longs?|shorts?)\s+(?:perps?\s+)?(?:positions?|trades?)\b", re.I)
+# the words after a side word with no market before it that keep it a position ("close the long now", "close all longs except doge");
+# any other word makes it a remark's ("before the long weekend")
+SIDE_NEXT = {'position', 'positions', 'trade', 'trades', 'one', 'ones', 'bet', 'bets', 'and', 'then', 'but', 'at', 'now', 'please', 'pls', 'plz',
+             'asap', 'if', 'when', 'once', 'on', 'in', 'for', 'with', 'of', 'out', 'off', 'by', 'before', 'after', 'or', 'first', 'fully', 'entirely',
+             'completely', 'immediately', 'quickly', 'fast', 'rn', 'today', 'tonight', 'again', 'already', 'except', 'excluding', 'besides', 'apart',
+             'aside', 'other', 'save', 'minus', 'keep', 'leave', 'not', 'without', 'to', 'into', 'from', 'so', 'too', 'as', 'that', 'which', 'i', 'it',
+             "it's", 'its', 'is', 'are', 'was', 'were', 'all', 'expect', 'accept', 'bar', "isn't", 'isnt', "aren't", 'arent', 'pos'}
+# a close aimed at the positions in profit or at a loss ("close all losing positions", "… positions that are down", "my green positions"):
+# Kivy reads no P&L filter — which position, each one's P&L said (review 2026-11-28: it closed every position)
+PNL_PICK_RE = re.compile(r"\b(?:losing|winning|profitable|unprofitable|green|red|negative|positive|underwater)\s+(?:perps?\s+)?(?:positions?|trades?|longs?|shorts?|ones?)\b"
+                         r"|\b(?:positions?|trades?|longs?|shorts?|ones?)\s+(?:(?:that|which)\s+(?:are|is|were|'re)\s+|currently\s+)?(?:in\s+(?:the\s+)?(?:profit|loss|red|green|money|plus|minus|black)|"
+                         r"at\s+a\s+(?:profit|loss)|up|down|green|red|losing|winning|negative|positive|profitable|underwater)\b|\b(?:losers|winners)\b", re.I)
+# words after "but / not / keep" that keep no position: the close is read as before ("close half, not all", "… and keep the rest")
+CLOSE_NOT_KEPT = re.compile(r"\s*(?:not\s+)?(?:the\s+)?(?:rest|remainder|all|everything|whole(?:\s+thing)?|entire\s+thing|it|them|other\s+half|yet|now|later|"
+                            r"quickly|fast|asap|slippage|fees?)\b", re.I)
+CLOSE_IF_RE = re.compile(r"\b(?:if|when|whenever|once|unless|as\s+soon\s+as)\b(?P<c>(?:[^,;.!?]|\.(?=\d))*)", re.I)
+CLOSE_IF_WORDS = re.compile(r"\d|\b(?:hits?|reach\w*|drops?|dips?|falls?|rises?|goes|gets|touch\w*|cross\w*|break\w*|price|profit|loss|green|red|up|down|above|below|"
+                            r"under|over|pumps?|dumps?|moons?|tanks?|crash\w*|liquidat\w*)\b", re.I)
+# "even if", "no matter if", "i don't care if": the close runs now anyway, it waits for nothing (review 2026-11-28)
+CLOSE_ANYWAY_RE = re.compile(r"(?:\beven|\bregardless(?:\s+of)?|\bno\s+matter|\b(?:don'?t|do\s+not|doesn'?t|dont)\s+care)\s*$", re.I)
+# words of a keep that name no market ("keep my doge open", "the doge one", "doge, please")
+KEEP_OWN = {'keep', 'keeping', 'leaving', 'alone', 'open', 'stay', 'stays', 'remain', 'remains', 'excluded', 'coin', 'please', 'pls', 'plz',
+            'thanks', 'thx', 'ty', 'cheers', 'asap', 'rn', 'now', 'ok', 'okay'}
+
+
+def _no_names(text):
+    """text without a recipient's name ("alice.sui", "@bob", "0x…"): data, never a market ("… and send it to alice.sui" kept no SUI)."""
+    return NAME_SPAN_RE.sub(' ', text or '')
+
+
+def _as_request(step):
+    """A step said with its -ing form or as "<name> gets …", said as a request when it becomes a close's next step ("lending the usdc on
+    navi" -> "lend the usdc on navi", "bob.sui gets 5 usdc" -> "send 5 usdc to bob.sui"); any other step as it is."""
+    g = re.match(r'(?i)(?P<n>%s)\s+(?:gets|receives|should\s+get|can\s+have)\s+(?P<a>\S.*)$' % NAME_SPAN_RE.pattern, step or '')
+    if g:                                            # "bob.sui gets 5 usdc" -> "send 5 usdc to bob.sui": words the send reader reads
+        return 'send %s to %s' % (g.group('a').strip(), g.group('n'))
+    m = re.match(r'(?i)\w+ing\b', step or '')
+    if not m or not re.fullmatch(r'(?i)(?:%s)' % _STEP_VERBS, m.group(0)):
+        return step
+    w = m.group(0).lower()
+    return (_GERUND.get(w) or ('bridge' if w == 'bridging' else w[:-3])) + step[m.end():]
+
+
+def _blank_names(text):
+    """text with each recipient's name blanked in place (same length): what a close reads its market and side from, so "send the usdc to
+    bob.sui" names no SUI (review 2026-11-28) while every position in the text stays where it was."""
+    return NAME_SPAN_RE.sub(lambda m: ' ' * len(m.group(0)), text or '')
+
+
+def _side_mkt(words):
+    """The market a few words name ("sui", "nikkei 225", "eth 20" -> ETH), or ''."""
+    s = MKTQ.sym(MKTQ.read(words, MANAGE_OWN))
+    return s or chart_symbol((words or ' ').split()[0]) or ''
+
+
+def close_sides(text):
+    """The sides a close names, read from the positions' own words (CLOSE_SIDE_RE): {'': the side of the close as a whole ("all my
+    shorts", "the long position"), SYM: the side typed with that market ("my sui short", "and eth long")}; a side said both ways is
+    dropped. A long / short in a remark names nothing ("i'm short on time", "it's taking too long", "before the long weekend")."""
+    out = {}
+    for m in CLOSE_SIDE_RE.finditer(_blank_names(text)):
+        key = ''
+        if m.group('sd') and m.group('m'):
+            key = _side_mkt(m.group('m'))
+            if not key:
+                continue                             # "close my big long": no market, no side read from it
+        elif m.group('sd') and m.group('d').lower() in ('and', 'or', 'plus', 'nor'):
+            continue                                 # "…, and long eth": a side after "and" comes with its market
+        elif m.group('sd'):
+            nx = (m.group('nx') or '').strip().lower()
+            if nx and re.match(r"[\w$&.'-]", nx) and nx not in SIDE_NEXT and not _side_mkt(nx):
+                continue                             # "before the long weekend"
+        out.setdefault(key, set()).add((m.group('sd') or m.group('sd2')).lower().rstrip('s'))
+    return {k: v.pop() for k, v in out.items() if len(v) == 1}
+
+
+def _kept_amb(text, at):
+    """(start, end) in the message of a kept market's name that means two things ("close everything except spx": SPX6900 or the S&P
+    500?), text being the kept words found at `at`; None when every kept name means one market."""
+    t = _no_names(text)
+    for x in re.finditer(r'(?:[^,;&+/]|(?<=[A-Za-z0-9])&(?=[A-Za-z0-9]))+', t):   # "s&p" is one name
+        for y in re.split(r'(?i)\b(?:and|or|nor)\b', x.group(0)):
+            f = MKTQ.read(y, MANAGE_OWN | KEEP_OWN)
+            if f and f['kind'] == 'ambiguous':
+                w = re.search(r'(?i)\b%s\b' % re.escape(f['word']), text)
+                return (at + w.start(), at + w.end()) if w else None
+    return None
+
+
+def _named_sym(text, own=MANAGE_OWN):
+    """The one market text names (the one name table, then a ticker), or None."""
+    w = MKTQ.sym(MKTQ.read(text, own, strict=True))
+    if w:
+        return w
+    return next((chart_symbol(x) for x in TICKER_WORD_RE.findall(MKT_SPACE_RE.sub(r'\1\2', text or ''))
+                 if x.lower() not in TRADE_STOP | own | MKTQ.POS_WORDS and chart_symbol(x)), None)
+
+
+def _syms_in(text):
+    """Every market text names: the one name table on its slot, else each ticker word ("close my sui short and eth long" -> SUI, ETH)."""
+    t = _no_names(text)
+    w = MKTQ.sym(MKTQ.read(t, MANAGE_OWN, strict=True))
+    if w:
+        return {w}
+    return {chart_symbol(x) for x in TICKER_WORD_RE.findall(MKT_SPACE_RE.sub(r'\1\2', t))
+            if x.lower() not in TRADE_STOP | MANAGE_OWN | MKTQ.POS_WORDS and chart_symbol(x)}
+
+
+def _keep_text(text):
+    """The words a keep word keeps: up to the end of its clause (CLOSE_KEEP_END), never a money step after it."""
+    m = CLOSE_KEEP_END.search(text or '')
+    return (text or '')[:m.start()] if m else (text or '')
+
+
+def _kept(text):
+    """The markets said after "but / except" ("my doge", "dogecoin and sui", "not the sui one", "doge, sui and eth"): a set, or None
+    when a part names none (then nothing is offered from a guess). A remark after a comma that names no market ends the list ("my doge,
+    it's doing great"); a recipient's name is no market."""
+    t = re.sub(r'(?i)^(?:\s*(?:not|for|of)\b)+', ' ', _no_names(text))
+    syms = []
+    for i, c in enumerate(x for x in re.split(r'\s*[,;]\s*', t) if x.strip()):
+        parts = [x for x in re.split(r'(?i)\s*(?:(?<![A-Za-z0-9])&|&(?![A-Za-z0-9])|\+|/|\band\b|\bor\b|\bnor\b)\s*', c) if x.strip()]   # "s&p": one name
+        ss = [_named_sym(x, MANAGE_OWN | KEEP_OWN) for x in parts]
+        if i and not any(ss):
+            break                                    # "…, it's doing great": a remark ends the list
+        if not ss or not all(ss):
+            return None
+        syms += ss
+    return set(syms) or None
+
+
+def _seen(text):
+    """Every market read in text, near misses too ("dogge"): never the example of what to close."""
+    t, out = _no_names(text), set()
+    for x in re.split(r'(?i)\s*(?:,|;|(?<![A-Za-z0-9])&|&(?![A-Za-z0-9])|\+|/|\band\b|\bor\b|\bnor\b)\s*', t):
+        f = MKTQ.read(x, MANAGE_OWN | KEEP_OWN)
+        if f and f.get('sym'):
+            out.add(f['sym'])
+    return out | {chart_symbol(w) for w in TICKER_WORD_RE.findall(MKT_SPACE_RE.sub(r'\1\2', t))
+                  if w.lower() not in TRADE_STOP | MANAGE_OWN | KEEP_OWN | MKTQ.POS_WORDS and chart_symbol(w)}
+
+
+def close_keep(msg):
+    """How a close's keep words read (CLOSE_KEEP_RE, CLOSE_BUT_RE, CLOSE_STAYS_RE): {'pre': the close's own words before them, 'named':
+    the markets those name, 'side': the one side they name ('' for none or both), 'keep': True when positions are kept open, 'kept':
+    the markets kept (a set; None: one of them names no market), 'seen': every market read after the keep words} — or None (no keep
+    words). A weak word keeps only when the close is aimed at everything and names no market first; the close's own market is never
+    kept ("close my eth long but eth looks weak" closes the ETH long; "close my sui short but keep my doge" the SUI short)."""
+    cands = []
+    st = CLOSE_STAYS_RE.search(msg)
+    if st:
+        cands.append((st.start(), st.start('k'), st.group('k'), False))
+    cands += [(m.start(), m.end(), _keep_text(msg[m.end():]), True) for m in CLOSE_KEEP_RE.finditer(msg)]
+    cands += [(m.start(), m.end(), _keep_text(msg[m.end():]), False) for m in CLOSE_BUT_RE.finditer(msg) if not CLOSE_NOT_KEPT.match(msg, m.end())
+              and (m.group(0).lower() not in CLOSE_TYPO_AT or CLOSE_AT_RE[CLOSE_TYPO_AT[m.group(0).lower()]].search(msg[:m.start()]))]
+    for at, end, kt, strong in sorted(cands, key=lambda c: c[0]):
+        kept = _kept(kt)
+        if not kept and KEEP_MONEY_RE.match(re.sub(r'(?i)^\s*(?:but\s+)?(?:keep|leave)(?:ing)?\b', '', kt)):
+            continue                                 # "… but keep my limit orders / the usdc in perps": money or orders, no position kept
+        pre = msg[:at]
+        named = _syms_in(pre)
+        if not strong and not kept and re.match(r'(?i)keep|leav', msg[at:end]) and not named and CLOSE_ALL_RE.search(pre) and kt.strip(' ,') \
+                and not KEEP_MONEY_RE.match(kt):
+            strong = True                            # "close everything but keep dogge": a keep of something unread asks, never closes it
+        if not strong and not kept:
+            continue                                 # "but do it quickly", "i'm not sure": nothing kept here
+        sd = close_sides(pre)
+        ke = CLOSE_KEEP_END.search(msg, end)         # the step said after the kept markets ("… & send it to alice.sui"): its own part
+        cut = (ke.start(), ke.end()) if ke and re.match(r'(?i)(?:%s)\b|%s' % (_STEP_VERBS, NAME_SPAN_RE.pattern), msg[ke.end():]) else None
+        return {'pre': pre, 'named': named, 'side': sd.get('', ''), 'sides': sd, 'keep': strong or (not named and bool(CLOSE_ALL_RE.search(pre))),
+                'kept': (kept - named) if kept else kept, 'seen': _seen(kt), 'amb': _kept_amb(kt, end),
+                'cut': cut}
+    return None
+
+
+def _no_kept_names(text):
+    """text without the numbers of market names in it ("nikkei 225", "us500", "spx6900"): a market's own number is no share or price, so a
+    choice like "close everything except US500" is answered, never "I won't guess" (review 2026-11-28)."""
+    def blank(m):
+        w = m.group(0)
+        return ' ' if re.search(r'\d', w) and (MKTQ.sym(MKTQ.read(w)) or chart_symbol(re.sub(r'[\s-]', '', w))) else w
+    return re.sub(r'(?i)\b[a-z&]+(?:[\s-]*\d+)\b', blank, _no_names(text))
+
+
+def close_words(msg, act, rest, address, kp=None):
+    """A close that keeps some positions open ("close everything but my doge", "close all but sui", "close all my shorts except sui") or
+    waits for a price ("close my doge if it hits 0.5"): Kivy reads neither as one close. Keeping: which position to close — each open
+    one the close aims at (its side, its markets) but the ones said to keep, every choice its own close, with the step said after it;
+    with a number or a share, or on a stop-loss / take-profit, it is said in words. Waiting: a close runs now, at the market price; a
+    take-profit or stop-loss closes at a price. kp: close_keep(msg). None when the close is neither."""
+    close = act in ('close', 'reduce')
+    if not close and not re.match(r'take|stop|tp|sl', act):
+        return None
+    cond = next((c for c in CLOSE_IF_RE.finditer(msg) if CLOSE_IF_WORDS.search(c.group('c')) and not CLOSE_ANYWAY_RE.search(msg[:c.start()])), None) if close else None
+    named = kp and not kp['keep'] and len(kp['named']) > 1   # "close my sui short and eth long but keep doge": each named one, its own close
+    if not (kp and kp['keep']) and not named and not cond:
+        return None
+    pos, later = [], (' Then say "%s" once it has closed.' % rest) if rest else ''   # the step said after the close: named, never dropped
+    if address:
+        perp_account(address)                        # several accounts, or one with orders on it: the choice card first (BLD-V1)
+        r = PERPACCT.need(lend_cli('perp-positions', address))
+        if kp and not r.get('has'):
+            return {'text': PERPACCT.blocked_text(r) or 'You have no Aftermath perps account yet, so nothing to %s.' % act}
+        pos = r.get('positions') or []
+    if cond:
+        sym = _named_sym(msg[:cond.start()])
+        mine = [p for p in pos if p['symbol'] == sym] if sym else (pos if len(pos) == 1 else [])
+        sym = sym or (mine[0]['symbol'] if mine else '<market>')
+        side = mine[0]['side'] if mine else ('short' if re.search(r'\bshort\b', msg, re.I) else 'long')
+        px = re.search(r'(?<![\d.])(\d[\d,]*(?:\.\d+)?)(?![\d.,])(?!\s*%)', cond.group('c'))   # a price, never "10%" or "profit is $5"
+        px = px.group(1).replace(',', '') if px and not re.search(r'\b(?:profit|loss|pnl|p&l|gains?|up|down)\b', cond.group('c'), re.I) else ''
+        try:
+            mark = float((perp_market(sym) or {}).get('price') or 0) if px and sym != '<market>' else 0
+        except Exception:
+            mark = 0
+        kind = 'stop loss' if mark and (float(px) > mark) != (side == 'long') else 'take profit'
+        return {'text': 'A close runs now, at the market price — it can\'t wait until %s. To close at a price, set a take-profit or stop-loss on '
+                        'the position, e.g. "%s at %s on my %s %s".%s' % (cond.group('c').strip(), kind, px or '<price>', sym, side, later)}
+    if not address:
+        return {'text': K()['no_wallet']}
+    if not pos:
+        return {'text': 'You have no open perps positions.'}
+    then = (' then ' + rest) if rest else ''
+    if kp['keep'] and kp.get('amb'):                 # "close everything except spx": SPX6900 or the S&P 500 — which one to keep? Each choice
+        a, b = kp['amb']                             # the whole request (review 2026-11-28: one was kept silently)
+        ma = MKTQ.ask(MKTQ.amb(msg[a:b]), lambda x: msg[:a] + x + msg[b:] + then)
+        if ma:
+            ma['text'] = ma['text'].replace('Which one do you mean?', 'Which one should stay open?')
+            return ma
+    kept = kp['kept']
+    sides = kp.get('sides') or {}
+    aim = [p for p in pos if (not kp['named'] or p['symbol'] in kp['named']) and (not kp['side'] or p['side'] == kp['side'])
+           and sides.get(p['symbol'], p['side']) == p['side']]   # what the close aims at: its markets, its side, each market's own side
+    if named and len(aim) < 2:
+        return None                                  # one named position (or none): its own close, read from the close's own words
+    pick = [p for p in aim if p['symbol'] not in (kept if kept is not None else kp['seen'])]
+    verb = act if close else ('stop loss at <price> on' if re.match(r'stop|sl', act) else 'take profit at <price> on')   # a reduce stays a reduce
+    share = re.match(r'(?i)\s*(?:please\s+)?(?:close|reduce)\s+(?:out\s+)?(half|a\s+third|a\s+quarter|\d+(?:\.\d+)?\s*%)(?=\s)', _no_names(msg)) if close else None
+    of = (share.group(1) + ' of ') if share else ''  # "close half of …": the example and each choice keep the close's own share (a full close
+    # was the example); a share in a remark ("…, it's up 20%") is none
+    eg = '%s %smy %s %s' % (verb, of, pick[0]['symbol'], pick[0]['side']) if pick else '%s %smy <market> long' % (verb, of)   # never a market said to keep
+    if kept and not pick:                            # every position the close aims at is one said to keep
+        if len(aim) == len(pos):
+            return {'text': 'Nothing else is open: you hold only your %s.' % ' and '.join('%s %s' % (p['symbol'], p['side']) for p in pos) + later,
+                    'widget': {'type': 'perppos', **r}}
+        return {'text': 'Nothing else to %s: your only %s %s the %s you said to keep.' % (verb, kp['side'] or 'such position', 'is' if len(aim) == 1 else 'are',
+                                                                                    ' and '.join('%s %s' % (p['symbol'], p['side']) for p in aim)) + later,
+                'widget': {'type': 'perppos', **r}}
+    only_share = named and share and not re.search(r'\d|\b(?:third|quarter|some|most|part)\b', _no_kept_names(msg).replace(share.group(1), ' '), re.I)
+    if not close or kept is None or not only_share and re.search(r'\d|\b(?:half|third|quarter|some|most|part)\b', _no_kept_names(msg), re.I):   # a share or a
+        return {'text': ('I won\'t guess what to leave out. ' if kp['keep'] else 'One close at a time. ') + 'Say it for one position at a time, e.g. "%s".%s' % (eg, later)}
+    return {'text': 'Which position should I %s? %s' % (verb, 'I won\'t guess what to leave open.' if kp['keep'] else 'Each close is its own transaction.'),
+            'widget': {'type': 'choose', 'options': [   # price: in words; "close half of my doge and eth": each choice keeps the share
+        {'label': '%s %s' % (p['symbol'], p['side']), 'sub': '%s %s' % (dec(p['size']), p['symbol']), 'ask': '%s %smy %s %s%s' % (verb, of, p['symbol'], p['side'], then)}
+        for p in pick]}}
+
+
 def perp_manage(msg, address):
     """'close my BTC position', 'cancel my SUI order', 'stop loss on my long': the positions card, with what to tap. First (QA
     2026-11-17): "add margin to my sui long" is answered here, never read as a new order (RDR-V8); a trade sentence with two
-    markets or two sides is asked about before the order reader takes the first one (RDR-V22)."""
+    markets or two sides is asked about before the order reader takes the first one (RDR-V22). "my dogecoin position" too
+    (position_view, 2026-11-27). A close reads its market and side from the position's own words: a recipient's name or a long / short
+    in a remark never picks one ("… send the usdc to bob.sui", "i'm short on time"); a P&L word or two named markets ask which
+    (review 2026-11-28)."""
+    pv = position_view(msg, address)
+    if pv:
+        return pv
     am = add_margin(msg, address)
     if am:
         return am
@@ -609,18 +1003,50 @@ def perp_manage(msg, address):
     if ta:
         return ta
     mm = PERP_MANAGE_RE.search(msg)
-    rest = ''
+    rest, close_all = '', False
+    if mm and mm.start() and mm.group(1).lower() in ('close', 'reduce'):
+        sep = re.search(r'\s*(?:[,;&+]|\.(?=\s)|\band\b|\bthen\b)\s*(?:(?:and|then)\s+)*$', msg[:mm.start()], re.I)
+        if sep and sep.start() and ORDERSTEPS.is_step(msg[:sep.start()]):   # "send 5 usdc from perps to bob.sui and close my long": the close read
+            r = perp_manage(msg[mm.start():], address)   # from its own words (the send's 5 closed 50% of a 10 SUI long; probe 2026-11-28),
+            return dict(r, text=(str(r.get('text') or '').rstrip() + ORDERSTEPS.say_step(msg[:sep.start()])).strip()) if r else None   # the step named
     if mm and mm.group(1).lower() in ('close', 'reduce'):
         tm = CLOSE_THEN_RE.search(msg, mm.end())
         if tm:                                       # read the close from its own clause; the rest is the next step
             msg, rest = msg[:tm.start()], tm.group('rest')
             mm = PERP_MANAGE_RE.search(msg)
+        close_all = bool(rest) and bool(mm) and bool(re.match(r'^\s*(?:please\s+)?close\s+(?:out\s+)?(?:everything|all|it\s+all|them\s+all|all\s+of\s+(?:it|them))\s*$', msg, re.I))   # "close
+        # everything then lend…" (2026-11-13): read on the close as typed, before a keep joins it (review 2026-11-28: "…, keep doge plus swap …" lost the close)
+        kr = re.match(r'(?i)\s*(?:but\s+)?(?:leave|keep)(?:ing)?\b', rest)
+        if kr and not CLOSE_NOT_KEPT.match(rest, kr.end()) and not KEEP_MONEY_RE.match(rest, kr.end()):
+            ke = CLOSE_KEEP_END.search(rest, kr.end())   # "close everything, keep doge and send it to alice.sui": the keep goes with the close, the
+            kt, after = (rest[kr.end():ke.start()], rest[ke.end():]) if ke else (rest[kr.end():], '')   # send stays the next step, named
+            if kt.strip(' ,'):                       # a keep Kivy can't read asks ("except"), never closes everything (review 2026-11-28)
+                msg, rest = '%s %s %s' % (msg, 'but' if _kept(kt) else 'except', kt.strip(' ,')), _as_request(after.strip())
+    kp = close_keep(msg) if mm and re.match(r'close|reduce|take|stop|tp|sl', mm.group(1), re.I) else None
+    if kp and kp['cut']:                             # "close everything except doge & send it to alice.sui": the step after the kept markets is
+        msg, rest = msg[:kp['cut'][0]], ' then '.join(x for x in (_as_request(msg[kp['cut'][1]:].strip()), rest) if x)   # the next step (review 2026-11-28)
+        kp = close_keep(msg)
+    scope = _blank_names(kp['pre'] if kp and not kp['keep'] else msg)   # "close my eth long but eth looks weak": the market from the close's own
+    # words, never a remark's; a recipient's name is no market ("… send the usdc to bob.sui" closed a SUI long; review 2026-11-28)
+    if not kp and mm and mm.group(1).lower() in ('close', 'reduce') and len(_syms_in(scope)) > 1 and not CLOSE_ALL_RE.search(scope):
+        sd = close_sides(scope)                      # "close my doge and eth positions": each its own close (review 2026-11-28: ETH was dropped)
+        kp = {'pre': scope, 'named': _syms_in(scope), 'side': sd.get('', ''), 'sides': sd, 'keep': False, 'kept': set(), 'seen': set(), 'amb': None, 'cut': None}
+    mq = MKTQ.read(scope, MANAGE_OWN, strict=True) if mm else None   # "close my dogecoin position": a full name from the one table, with the order rules (2026-11-27)
+    mq0 = MKTQ.read(scope, MANAGE_OWN) if mm and not mq else None
+    mq = mq or (mq0 if mq0 and mq0['key'] in MKTQ.POS_WORDS and MKTQ.sym(mq0) else None)   # "close my net long": the NET market, never "the
+    # only position" (review 2026-11-28: it closed a SUI long; "my net position" alone, a view, names no market)
     names_mkt = mm and mm.group(1).lower() not in ('flip', 'reverse') and not re.search(r'\b(?:suilend|navi|lend\w*|ember|matrix\s*dock|wallet|vault|swap)\b', msg, re.I) \
-        and any(chart_symbol(w) for w in TICKER_WORD_RE.findall(MKT_SPACE_RE.sub(r'\1\2', msg))
-                           if w.lower() not in TRADE_STOP | {'close', 'cancel', 'half', 'all', 'flip', 'reduce'})   # "close half of my us500" (2026-10-23)
-    close_all = bool(rest) and bool(mm) and bool(re.match(r'^\s*(?:please\s+)?close\s+(?:out\s+)?(?:everything|all|it\s+all|them\s+all|all\s+of\s+(?:it|them))\s*$', msg, re.I))   # "close everything then lend…" (2026-11-13)
-    if not mm or not (PERP_CTX_RE.search(msg) or names_mkt or close_all or re.search(r'take[\s-]*profit|stop[\s-]*loss', msg, re.I)) or CHAIN_PERPS.search(msg) and re.search(r'\b(?:suilend|navi|lend)', msg, re.I):
+        and (bool(mq) or any(chart_symbol(w) for w in TICKER_WORD_RE.findall(MKT_SPACE_RE.sub(r'\1\2', scope))
+                             if w.lower() not in TRADE_STOP | {'close', 'cancel', 'half', 'all', 'flip', 'reduce'} | MKTQ.POS_WORDS))   # "close half of my us500" (2026-10-23)
+    kept_mkt = bool(kp and kp['keep'] and (kp['kept'] or kp.get('amb')))   # "close everything except spx6900": the kept market is named
+    if not mm or not (PERP_CTX_RE.search(msg) or names_mkt or kept_mkt or close_all or re.search(r'take[\s-]*profit|stop[\s-]*loss', msg, re.I)) or CHAIN_PERPS.search(msg) and re.search(r'\b(?:suilend|navi|lend)', msg, re.I):
         return None
+    cw = close_words(msg, mm.group(1).lower(), rest, address, kp)
+    if cw:                                           # "close everything but my doge", "close my doge if it hits 0.5": never one close read from
+        return cw                                    # the market named (review 2026-11-28)
+    ma = MKTQ.ask(mq, lambda x: msg[:mq['s']] + x + msg[mq['e']:])
+    if ma:                                           # "close my spx position": SPX6900 or the S&P 500? "my dogecoins long": "Did you mean DOGE?"
+        return ma
     if not address:
         return {'text': K()['no_wallet']}
     perp_account(address)                            # several accounts, or one with orders on it: the choice card first (BLD-V1)
@@ -628,34 +1054,55 @@ def perp_manage(msg, address):
     if not r.get('has'):
         return {'text': PERPACCT.blocked_text(r) or 'You have no Aftermath perps account yet, so nothing to %s.' % mm.group(1).lower()}
     syms = {p['symbol'] for p in r.get('positions') or []}
-    word = None
+    word = MKTQ.sym(mq)
+    if word and re.search(r'\d', mq['word']):
+        msg = msg[:mq['s']] + ' ' + msg[mq['e']:]    # a name's own numbers ("nikkei 225") are no price and no amount
     # market names with digits too ("US500", "us 500", "jp225"): found here, then hidden so their digits aren't read as a price
     # or an amount (2026-10-23: "set stop loss on us500 at 7300" became a stop-loss at 500)
     msg = MKT_SPACE_RE.sub(lambda m: (m.group(1) + m.group(2)) if chart_symbol(m.group(1) + m.group(2)) else m.group(0), msg)
-    for w in TICKER_WORD_RE.findall(msg):
+    fell = None                                      # the close's own words; "us 500" joined as msg is, never "doge 200" (2026-11-28)
+    sc = MKT_SPACE_RE.sub(lambda m: (m.group(1) + m.group(2)) if chart_symbol(m.group(1) + m.group(2)) else m.group(0), scope)
+    for w in ([] if word else TICKER_WORD_RE.findall(sc)):
         if w.lower() not in TRADE_STOP | {'close', 'cancel', 'all', 'half', 'position', 'positions', 'orders', 'everything', 'flip', 'stop',
-                                          'loss', 'take', 'profit', 'into', 'existing', 'now', 'but', 'leave', 'don', 'any', 'reverse'} and chart_symbol(w):
-            word = chart_symbol(w)
+                                          'loss', 'take', 'profit', 'into', 'existing', 'now', 'but', 'leave', 'don', 'any', 'reverse'} | MKTQ.POS_WORDS and chart_symbol(w):
+            word = fell = chart_symbol(w)
             if re.search(r'\d', w):
                 msg = re.sub(r'\b%s\b' % re.escape(w), ' ', msg)
             break
     act, fix = mm.group(1).lower(), ''
     pos = r.get('positions') or []
     if act in ('close', 'reduce', 'take profit', 'stop loss', 'tp', 'sl') or re.match(r'take|stop|tp|sl', act):
+        if fell and act in ('close', 'reduce') and CLOSE_ALL_RE.search(scope) and len(pos) > 1:   # a close of everything with words around a
+            then = (' then ' + rest) if rest else ''   # market ("close everything expect doge", "… that isn't doge"): which position — never the
+            return {'text': 'Which position should I %s? I won\'t guess what to leave open.' % act, 'widget': {'type': 'choose', 'options': [   # close of
+                {'label': '%s %s' % (p['symbol'], p['side']), 'sub': '%s %s' % (dec(p['size']), p['symbol']), 'ask': '%s my %s %s%s' % (act, p['symbol'], p['side'], then)}
+                for p in pos]}}                       # the market found (review 2026-11-28)
         if word and word not in syms:
             return {'text': 'You have no open %s position.%s' % (word, (' Open: ' + ', '.join(sorted(syms)) + '.') if syms else ''), 'widget': {'type': 'perppos', **r}}
         if not pos:
             return {'text': 'You have no open perps positions.'}
+        sd = close_sides(scope)                      # the side from the position's own words, never a remark's ("i'm short on time"; review 2026-11-28)
+        side = (sd.get(word) or sd.get('', '')) if act in ('close', 'reduce') else ''
+        pool = [p for p in pos if not side or p['side'] == side]   # "close my sui long" with only a SUI short: never the other side (review 2026-11-28)
+        if side and not [p for p in pool if not word or p['symbol'] == word]:
+            return {'text': 'You have no open %s.%s' % (('%s %s' % (word, side)) if word else '%s position' % side,
+                                                       ' Open: ' + ', '.join('%s %s' % (p['symbol'], p['side']) for p in pos) + '.'), 'widget': {'type': 'perppos', **r}}
         mk = {x['symbol']: x for x in perp_market_list()}
         row = lambda p, f: {'symbol': p['symbol'], 'side': p['side'], 'size': p['size'], 'entry': p.get('entry'), 'liq': p.get('liquidation'),
                             'pnl': p.get('pnl'), 'frac': f, 'mark': (mk.get(p['symbol']) or {}).get('price'), 'image': (mk.get(p['symbol']) or {}).get('image')}
+        then = (' then ' + rest) if rest else ''     # the step after the close, on every choice (it was lost on tap)
+        if not word and act in ('close', 'reduce') and PNL_PICK_RE.search(scope):
+            sgn = lambda v: ('+' if float(v or 0) >= 0 else '-') + '$' + dec(abs(float(v or 0)), 4)
+            return {'text': 'Which position should I %s? I won\'t pick by profit or loss — here is each one\'s P&L now.' % act, 'widget': {'type': 'choose', 'options': [
+                {'label': '%s %s' % (p['symbol'], p['side']), 'sub': 'P&L %s' % sgn(p.get('pnl')), 'ask': '%s my %s %s%s' % (act, p['symbol'], p['side'], then)}
+                for p in pool]}}
         every = re.search(r'\b(?:all|every|everything)\b.*\bpositions\b|\bpositions\b.*\ball\b|\bclose\s+(?:it\s+)?all\b(?!\s+(?:of\s+)?(?:my\s+)?\w+\s+(?:long|short|position)\b)|\bclose\s+everything\b', msg, re.I)
-        if not word and (len(pos) > 1 and not (every and act in ('close', 'reduce'))):
+        if not word and (len(pool) > 1 and not (every and act in ('close', 'reduce'))):
             return {'text': 'Which position?', 'widget': {'type': 'choose', 'options': [
                 {'label': '%s %s' % (p['symbol'], p['side']), 'sub': '%s %s' % (dec(p['size']), p['symbol']),
-                 'ask': re.sub(r'\b(my|the)\b', r'\1 %s' % p['symbol'], msg, count=1, flags=re.I) if re.search(r'\b(my|the)\b', msg, re.I) else msg + ' ' + p['symbol']}
-                for p in pos]}}
-        pick = [p for p in pos if p['symbol'] == word] if word else pos
+                 'ask': (re.sub(r'\b(my|the)\b', r'\1 %s' % p['symbol'], msg, count=1, flags=re.I) if re.search(r'\b(my|the)\b', msg, re.I) else msg + ' ' + p['symbol']) + then}
+                for p in pool]}}
+        pick = [p for p in pool if p['symbol'] == word] if word else pool
         if act in ('close', 'reduce'):
             f = 1.0
             ca = close_ask(msg, pick)                 # "close a fifth / 50 (of 20) / $5 of my sui long", "close it at 2": asked (QA 2026-11-17, RDR-V16)
@@ -798,8 +1245,9 @@ def one_market(msg):
     t = MKT_SPACE_RE.sub(lambda m: (m.group(1) + m.group(2)) if chart_symbol(m.group(1) + m.group(2)) else m.group(0), str(msg or ''))
     if len({'short' if w.lower() in ('short', 'sell') else 'long' for w in SIDE_WORD_RE.findall(t)}) > 1:
         return None
+    one = MKTSLOT.sym(t)                             # the market slot's, never a ticker borrowed from elsewhere (2026-11-26)
     mks = list(dict.fromkeys(chart_symbol(w) for w in TICKER_WORD_RE.findall(t) if w.lower() not in TRADE_STOP | {'kivy', 'can', 'you'} and chart_symbol(w)))
-    return mks[0] if len(mks) == 1 else None
+    return one if one and set(mks) <= {one} else None
 
 
 def trade_ask(msg):
@@ -809,9 +1257,14 @@ def trade_ask(msg):
     pt = parse_trade(msg)
     if not pt:
         return None
-    t = MKT_SPACE_RE.sub(lambda m: (m.group(1) + m.group(2)) if chart_symbol(m.group(1) + m.group(2)) else m.group(0), msg.lower())
+    # a recipient is data, never a market word: "… and send 5 usdc to bob.sui" asked "DOGE or SUI?" (2026-11-27)
+    t = MKT_SPACE_RE.sub(lambda m: (m.group(1) + m.group(2)) if chart_symbol(m.group(1) + m.group(2)) else m.group(0), ADDR_NAME_RE.sub(' ', msg.lower()))
     sides = list(dict.fromkeys('short' if w.lower() in ('short', 'sell') else 'long' for w in SIDE_WORD_RE.findall(t)))
-    mks = list(dict.fromkeys(chart_symbol(w) for w in re.findall(r'[a-z&][a-z0-9&]{1,9}', t) if w not in TRADE_STOP and chart_symbol(w)))
+    found = [(m.start(), chart_symbol(m.group(0))) for m in re.finditer(r'[a-z&][a-z0-9&]{1,9}', t) if m.group(0) not in TRADE_STOP and chart_symbol(m.group(0))]
+    sl = MKTSLOT.read(t)                             # a full name in the market slot names a market too ("the link says long ripple $10")
+    if sl and sl['kind'] in ('name', 'ticker'):
+        found.append((sl['s'], sl['sym']))
+    mks = list(dict.fromkeys(s for _, s in sorted(found)))
     if len(sides) > 1:
         return {'text': 'That is two orders (a %s and a %s). One order per card — say the one you want, e.g. "%s %s $10 2x".' % (sides[0], sides[1], sides[-1], mks[-1] if mks else 'ETH')}
     if len(mks) < 2:
@@ -820,7 +1273,7 @@ def trade_ask(msg):
         return {'text': 'Which market — %s? Say the order again with one market.' % ' or '.join(mks[:4])}
     tail = ('' if not pt.get('usd') else ' $%s' % AM._plain(pt['usd'])) + ('' if not pt.get('lev') else ' %sx' % AM._plain(pt['lev']))
     return {'text': 'You named %d markets. Which one should the order be on?' % len(mks), 'widget': {'type': 'choose', 'options': [
-        {'label': '%s %s%s' % (pt['side'].title(), x, tail), 'ask': '%s %s%s' % (pt['side'], x, tail)} for x in mks[:4]]}}
+        {'label': '%s %s%s' % (pt['side'].title(), x, tail), 'ask': '%s %s%s' % (pt['side'], MARKETASK.plain(x), tail)} for x in mks[:4]]}}
 
 
 PERP_CUSHION = 1.005                                   # the order card keeps 0.5% of margin spare (price moves while signing)
@@ -909,11 +1362,12 @@ def perp_math_card(pt, msg, address, lev):
     and NO leverage -> the leverage (and size) that uses the margin — all the free perps margin unless they named some.
     With a leverage too, an amount just becomes its $ size. Returns a reply, or None to let the normal order path go on."""
     sym, side = pt['sym'], pt['side']
+    ps = MARKETASK.plain(sym)                           # how a choice names the market ("spx6900": the ticker SPX would be asked about again)
     if pt.get('liq') and pt.get('lev'):
         return {'text': 'The leverage sets where a position is liquidated, so I need one or the other. Which should I keep?',
                 'widget': {'type': 'choose', 'options': [
-                    {'label': '%gx leverage' % pt['lev'], 'sub': 'liquidation follows from it', 'ask': '%s %s %s%gx' % (side, sym, ('$%g ' % pt['usd']) if pt.get('usd') else '', pt['lev'])},
-                    {'label': 'Liquidation at %s' % fmt_px(pt['liq']), 'sub': 'Kivy works out the leverage', 'ask': '%s %s liquidation at %s' % (side, sym, num_plain(pt['liq']))}]}}
+                    {'label': '%gx leverage' % pt['lev'], 'sub': 'liquidation follows from it', 'ask': '%s %s %s%gx' % (side, ps, ('$%g ' % pt['usd']) if pt.get('usd') else '', pt['lev'])},
+                    {'label': 'Liquidation at %s' % fmt_px(pt['liq']), 'sub': 'Kivy works out the leverage', 'ask': '%s %s liquidation at %s' % (side, ps, num_plain(pt['liq']))}]}}
     if not (pt.get('qty') or pt.get('liq') or (pt.get('usd') and not pt.get('lev'))):
         return None
     try:
@@ -932,12 +1386,12 @@ def perp_math_card(pt, msg, address, lev):
         opts = []
         if sol.get('why') == 'too_big':
             opts.append({'label': 'Open the max: $%s' % num_plain(round(sol['usd_max'] * 0.995, 2)), 'sub': '%gx, all your margin' % sol['max_lev'],
-                         'ask': '%s %s $%s %gx' % (side, sym, num_plain(round(sol['usd_max'] * 0.995, 2)), sol['max_lev'])})
+                         'ask': '%s %s $%s %gx' % (side, ps, num_plain(round(sol['usd_max'] * 0.995, 2)), sol['max_lev'])})
         if sol.get('why') == 'too_close':
             safe = sol['liq_best'] * (0.998 if side == 'long' else 1.002)       # a hair inside the limit, so it always opens
             sol['text'] = 'Liquidation at %s needs %.1fx; %s allows %gx, so the closest is about %s.' % (fmt_px(pt['liq']), sol['lev_need'], sym, sol['max_lev'], fmt_px(safe))
             opts.append({'label': 'Liquidation at %s' % fmt_px(safe), 'sub': 'the closest %s allows' % sym,
-                         'ask': '%s %s liquidation at %s' % (side, sym, num_plain(round(safe, 6)))})
+                         'ask': '%s %s liquidation at %s' % (side, ps, num_plain(round(safe, 6)))})
         return {'text': sol['text'], 'widget': {'type': 'choose', 'options': opts} if opts else None}
     usd, L = sol['usd'], sol['lev']
     img = perp_market(sym).get('image')
@@ -1006,3 +1460,5 @@ from .lending import coin_px, lent_hint, to_opts  # noqa: E402
 from .chains import CHAIN_PERPS  # noqa: E402
 from .cards import share_said  # noqa: E402
 from .txreads import rev_fee_pct  # noqa: E402
+from .marketnames import CHART_ALIASES, market_words  # noqa: E402
+from . import marketslot as MKTSLOT, marketask as MARKETASK, marketq as MKTQ, ordersteps as ORDERSTEPS  # noqa: E402

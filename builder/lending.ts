@@ -22,6 +22,7 @@ import { Transaction } from '@mysten/sui/transactions';
 import { grpc } from './chain.ts';
 import { normType } from './txfacts.ts';
 import { byKey, type Coin, DEC, KIVY_COINS, type LendStep, type Market, MARKETS, type Reward, settle, simulate, SUI_VAULT_MARKETS, USDC } from './core.ts';
+import { isTyped } from './guard.ts';
 import { suilendClaim, suilendCollateral, suilendDeposit, suilendKnownCoins, suilendLend, suilendPosition, suilendPositionsAll, suilendRate, suilendRateRows, suilendRewards } from './suilend.ts';
 import { naviClaim, naviCollateral, naviDeposit, naviKnownCoins, naviLend, naviPosition, naviPositionsAll, naviRate, naviRateRows, naviRewards, suiVaultCollateral, suiVaultRateRows, vaultClaim, vaultCollateral, vaultDeposit, vaultLend, vaultPosition, vaultPositionsAll, vaultRate, vaultRewards } from './navi.ts';
 
@@ -72,7 +73,7 @@ export async function build(addr: string, key: string, action: string, amountArg
   let size = 0;
   try { size = await simulate(tx); }                 // never hand the user a transaction that would fail
   catch (e: any) {
-    if (/unwrap_spot_price|price/i.test(String(e?.message)) && m.protocol === 'suilend')
+    if (!isTyped(e) && /unwrap_spot_price|price/i.test(String(e?.message)) && m.protocol === 'suilend')   // a typed failure: as it is (2026-11-27)
       throw new Error(`Your ${m.name} account also holds coins whose price isn't fresh on chain right now — try again in a minute, or withdraw in the Suilend app.`);
     throw e;
   }
@@ -129,14 +130,16 @@ async function usdPrices(types: string[]) {
   } catch { return {} as Record<string, number>; }
 }
 
-// GET /rewards — callers: server.py defi_positions() and /api/lend/rewards. only = a market key, p-suilend / p-navi, or all
-export async function rewards(addr: string, only?: string) {
+// GET /rewards — callers: server.py defi_positions() and /api/lend/rewards. only = a market key, p-suilend / p-navi, or all.
+// A reader that fails counts as no rewards there (one market never fails the list); typed: where its typed failures go (buildClaim)
+export async function rewards(addr: string, only?: string, typed?: any[]) {
   const jobs: Promise<Reward[]>[] = [];
+  const none = (e: any): Reward[] => { if (typed && isTyped(e)) typed.push(e); return []; };
   for (const m of [...MARKETS, ...SUI_VAULT_MARKETS]) {                 // NAVI's SUI vaults pay rewards too
     if (only && only !== 'all' && only !== m.key && only !== 'p-' + m.protocol) continue;   // 'p-suilend' / 'p-navi': one protocol's markets (2026-10-25)
-    if (m.protocol === 'suilend') jobs.push(suilendRewards(m, addr).catch(() => []));
-    else if (m.kind === 'lending') jobs.push(naviRewards(addr).catch(() => []));
-    else jobs.push(vaultRewards(m, addr).catch(() => []));
+    if (m.protocol === 'suilend') jobs.push(suilendRewards(m, addr).catch(none));
+    else if (m.kind === 'lending') jobs.push(naviRewards(addr).catch(none));
+    else jobs.push(vaultRewards(m, addr).catch(none));
   }
   const all = (await Promise.all(jobs)).flat();
   const px = await usdPrices([...new Set(all.filter((r) => !r.usd).map((r) => r.coinType))]);
@@ -144,10 +147,17 @@ export async function rewards(addr: string, only?: string) {
   return all;
 }
 
+// Nothing to claim: "No rewards to claim right now" only when every reader answered; when one failed typed (Suilend's SDK refusing
+// at start while Suilend updates its contracts), that failure, which the server words — the claim card said "You have no Suilend
+// lending rewards to claim" to people who had some (review 2026-11-27). (exported for tests/test_upgradewarn_20261127.mts)
+export function nothingToClaim(typed: any[]): Error {
+  return typed.find((e) => e?.upgrade) ?? typed[0] ?? new Error('No rewards to claim right now');
+}
 // GET /build with action "claim" — one transaction claiming every listed reward. Caller: server.py claim_card()
 export async function buildClaim(addr: string, only: string) {
-  const rs = await rewards(addr, only);
-  if (!rs.length) throw new Error('No rewards to claim right now');
+  const typed: any[] = [];
+  const rs = await rewards(addr, only, typed);
+  if (!rs.length) throw nothingToClaim(typed);
   const tx = new Transaction();
   tx.setSender(addr);
   for (const m of [...MARKETS, ...SUI_VAULT_MARKETS]) {

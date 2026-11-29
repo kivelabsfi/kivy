@@ -2,20 +2,16 @@
 build, several times, partly from the builder's own answer (plan_steps, intent_actions, the guards) — the thing being judged
 helps write the standard it is judged by. make_plan() writes the plan's SHAPE once, from the user's request alone, BEFORE the
 build: its step kinds and the ordered services (withdraw, swap, lend, send, perps …). shadow() compares it with today's
-derivation after every build and counts the differences per card kind (DATA/plan_shadow.json, "kivy plan shadow:" lines).
-Nothing reads make_plan yet. When a card kind shows zero differences for a week, its views (steps, fee count, check 2
-expectations) move onto the plan, one kind at a time, each with the owner's OK and a dry + small live round (tracker, phase 4).
+derivation after every build and logs a difference ("kivy plan shadow:" lines, once an hour per kind and difference).
+Nothing reads make_plan yet. Its per-kind counts file (DATA/plan_shadow.json) was retired on 2026-11-26 (item 12 of that day's
+recommendations): nothing ever read it, and a shape-only comparison proves little — after 11 clean days the shape views were
+found to equal today's already. The next step is a plan WITH amounts (plan-first B), gated on the suite and the lying-builder
+tests (tests/test_composeamounts_20261126.py), not on a week of live counts; this shadow goes once that one exists.
 """
 # How it runs: imported by site/server.py; Handler._send calls shadow() next to the old derivation (never changes the answer).
-import json
-import threading
 import time
 
-from . import settings
-
-_LOCK = threading.Lock()
 _SEEN = {}
-SAVE = False                                         # the service only (server.py start-up), like ai_day.json
 AMOUNTLESS = {'dust', 'perp'}                         # need the builder's quote or the order book: shape only partly known up front
 
 
@@ -95,7 +91,7 @@ def make_plan(path, req):
 
 
 def shadow(path, req, old_steps, old_actions, log=print):
-    """Compare the request-only plan with today's derivation; count per kind; one log line per kind and difference every hour."""
+    """Compare the request-only plan with today's derivation; one log line per kind and difference every hour."""
     try:
         p = make_plan(path, req)
         old_s = sorted(old_steps or [])
@@ -105,7 +101,6 @@ def shadow(path, req, old_steps, old_actions, log=print):
             diffs.append('steps %s vs %s' % (','.join(p['steps']) or '-', ','.join(old_s) or '-'))
         if p['known'] and p['services'] != old_v:
             diffs.append('services %s vs %s' % ('>'.join(p['services']) or '-', '>'.join(old_v) or '-'))
-        _count(p['kind'], diffs)
         if diffs:
             key = (p['kind'], tuple(diffs))
             if time.time() - _SEEN.get(key, 0) > 3600:
@@ -115,26 +110,3 @@ def shadow(path, req, old_steps, old_actions, log=print):
     except Exception as exc:
         log('kivy plan shadow: error %s' % type(exc).__name__, flush=True)
         return None
-
-
-def _count(kind, diffs):
-    if not SAVE:
-        return
-    f = settings.DATA / 'plan_shadow.json'
-    day = time.strftime('%Y-%m-%d', time.gmtime())
-    with _LOCK:
-        try:
-            d = json.loads(f.read_text())
-        except (OSError, ValueError):
-            d = {}
-        k = d.setdefault(day, {}).setdefault(kind, {'n': 0, 'diff': 0})
-        k['n'] += 1
-        k['diff'] += bool(diffs)
-        for old in sorted(d)[:-30]:
-            d.pop(old, None)
-        try:
-            tmp = f.with_name(f.name + '.tmp')
-            tmp.write_text(json.dumps(d))
-            tmp.replace(f)
-        except OSError:
-            pass

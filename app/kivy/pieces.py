@@ -8,9 +8,11 @@ and tests that use them through server.py (S.name, kivy.seam) are unchanged."""
 # the other reader modules at the END (they call each other in a cycle — see the note there).
 import re
 from . import perpacct as PERPACCT
+from . import paused as PAUSED
 from . import amounts as AM
 from .config import cap_usd, disp
 from .intentwords import COIN_NAMES, INTENT_STOP, VERB_OF
+from .policy import payees_refusal
 
 
 # ── Ways of saying a multi-step plan + the "pieces" reader (Claude's and a reviewer 3-4 step scenarios, 2026-11-07/08) ──
@@ -213,6 +215,9 @@ def pieces_parse(msg, address):
             if to == address.lower():
                 return {'text': '%s…%s is your own wallet — sending there moves nothing. Remove it and ask again.' % (address[:6], address[-4:])}
             p['dest'] = ('send', to, p['dest'][1])   # the name stays on the card's step, the full address below it
+    why = payees_refusal((p['dest'][1], p['dest'][2] if len(p['dest']) > 2 else '') for p in pieces if p['dest'] and p['dest'][0] == 'send')
+    if why:                                          # an address no one can own, typed or behind a name (2026-11-26): refused
+        return {'text': why}
     if head is None and pieces[0]['amt'][0] == 'units' and pieces[0]['coin'] and pieces[0]['coin'] != src_coin and len(pieces) > 1 \
             and all(p['amt'][0] in ('frac', 'rest') and p['coin'] in (None, pieces[0]['coin']) for p in pieces[1:]):
         return None                                  # "swap 10 sui to usdc, half into perps, half on navi": ALL of it swapped, then the USDC split — the plain reader's (C6)
@@ -347,7 +352,7 @@ def pieces_parse(msg, address):
             if not lr:
                 where = ', '.join(LEND_MKTS.get(x['market'], x['name']) for x in lend_rows_for(to)) or 'nowhere Kivy supports'
                 wname = LEND_MKTS.get(mk) or (mk[4:].title().replace('Navi', 'NAVI') if mk.startswith('fam:') else 'that market')
-                return {'text': '%s can\'t be lent on %s. Where it can be lent: %s.' % (disp(to), wname, where)}
+                return {'text': PAUSED.where_else(disp(to), mk.replace('fam:', ''), wname, where, tail='Where it can be lent')}
             k['market'], k['apr'] = lr[0]['market'], round(float(lr[0]['total_apr']), 2)
         if to != src_coin:
             try:

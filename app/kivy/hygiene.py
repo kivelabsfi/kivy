@@ -10,7 +10,11 @@ import json
 import re
 from pathlib import Path
 from . import amounts as AM
+from . import followup as FOLLOWUP
+from . import perpsend as PERPSEND
+from . import perpslend as PERPSLEND
 from . import perpwords as PERPWORDS
+from .patterns import keep_names
 
 
 try:                                                 # the 2048 seed-phrase words (public list): a pasted seed phrase is never sent on (2026-10-25)
@@ -53,6 +57,7 @@ def _rewrite_ok(before):
     return not (_NEG_BEFORE_RE.search(before) or _QUOTED_BEFORE_RE.search(before))
 
 
+@keep_names
 def tidy_amounts(msg):
     """Amounts as people type them: ".1" = 0.1 (it was read as 1 — ten times more), "0,1" = 0.1 (a comma before 1-2 digits is a
     decimal point; "1,000" stays a thousand), "0.1sui" = "0.1 sui", "1k" = 1000, "five sui" = "5 sui". Addresses are never touched."""
@@ -103,7 +108,50 @@ def tidy_amounts(msg):
                   nw[m.group(1).lower()] + ' ' if (ckey(m.group(2)) or lend_token(m.group(2))) else m.group(0), out))   # "3/4 sui" = 0.75 SUI
 
 
-def tidy_wording(msg):
+def account_names():
+    """The connected accounts' nicknames and wallet names (first word), for this request; [] for anything malformed."""
+    out = []
+    for x in getattr(XW, 'accounts', None) or []:
+        if isinstance(x, dict):
+            out += [str(n).lower() for n in (x.get('n') if isinstance(x.get('n'), list) else []) if isinstance(n, str)] + str(x.get('w') or '').lower().split()[:1]
+    return out
+
+
+def has_usdc(address):
+    """The wallet holds USDC to lend (True when it could not be read, or no wallet is connected)."""
+    try:
+        b = all_balances(address)
+        return b is None or float(b.get('USDC') or 0) >= 0.01
+    except Exception:
+        return True
+
+
+def perps_free(address, amount=False):
+    """The perps account holds margin to take out (True when it could not be read, or no wallet is connected). amount: the USDC free
+    instead (None when it can't be read)."""
+    try:
+        acct = perp_account(address) if address else None
+        v = float(acct.get('collateral') or 0) if isinstance(acct, dict) and acct and acct.get('ok', True) is not False else None
+    except Exception:
+        v = None
+    return v if amount else (v is None or v >= 0.01)
+
+
+def perps_money(t, history=None):
+    """Perps money into lending (kivy/perpslend.py) or to someone (kivy/perpsend.py), in the chain reader's words: whole messages, typed right.
+    Not after a withdrawal from perps the person just signed: "now lend the usdc from perps" is the money in the wallet, not the margin that
+    is left (third review)."""
+    try:
+        names, signed = account_names(), FOLLOWUP.signed(history)
+        return PERPSEND.wording(t if signed else PERPSLEND.wording(t, names), history, names, signed)
+    except Exception as exc:
+        PERPSEND.forget()
+        print('kivy perps_money:', str(exc)[:160], flush=True)
+        return t
+
+
+@keep_names
+def tidy_wording(msg, history=None):
     """Everyday wrappers around a request, removed before any reader sees it (2026-10-27): a trailing "please"/"thanks"
     (it made 'ember please' read as Suilend Main), "can you …" before an action, "get/take/pull X (back) out of M" = withdraw,
     and a trailing "and withdraw it" (read as a second starting coin)."""
@@ -114,6 +162,9 @@ def tidy_wording(msg):
     t = re.sub(r'^(?:right|right\s+then|ok\s+so|so\s+yeah)\s*,\s*', '', t, flags=re.I)
     t = re.sub(r'https?://\S+|\b[\w-]+(?:\.[\w-]+)*\.(?:xyz|com|io|net|org|app|finance|fi|co|me|link|site|top|club|live|info)\b(?:/\S*)?', 'a link', t, flags=re.I)   # a URL's words are not an order (2026-11-01)
     t = re.sub(r'\bSU[l1]\b', 'SUI', t)
+    t = re.sub(r'^\s*asap\b[\s,:!.-]*(?=\w)', '', t, flags=re.I)
+    t = PERPWORDS.place_first(t)                      # "from perps, withdraw 5 usdc …": the place back in its step (2026-11-27)
+    t = perps_money(t, history)                       # "lend my perps usdc on navi", "get my usdc out of af and into suilend" (2026-11-25)
     t = PERPWORDS.split_places(t, lambda x: chain_market(x)[0] not in (None, 'best', 'there'))   # "split 40 usdc between perps and navi": places, not coins (C10)
     t = re.sub(r'^(?:split|divide)\s+(\d[\d.]*\s+[A-Za-z][A-Za-z0-9]{1,9})\s*[:,]?\s*(?=half\s+(?:to|into)\b)', r'swap \1: ', t, flags=re.I)
     t = re.sub(r'^(?:split|divide)\s+(\d[\d.]*\s+[A-Za-z][A-Za-z0-9]{1,9})\s+(?:evenly\s+|equally\s+)?(?:between|into)\s+([A-Za-z][A-Za-z0-9]{1,9})\s+(?:and|&)\s+([A-Za-z][A-Za-z0-9]{1,9})\s*[.!]*$',
@@ -166,8 +217,9 @@ def tidy_wording(msg):
     um = re.match(r'^unstake\s+(.+?)\s+from\s+(%s)\s*[.!]*$' % G_LEND_MKT, t, re.I)
     if um:                                            # "unstake all my ssui from suilend": withdraw it and swap to SUI
         t = 'withdraw %s from %s, swap it to SUI, keep it in my wallet' % (re.sub(r'^my\s+|^all\s+my\s+', lambda x: 'all ' if 'all' in x.group(0).lower() else '', um.group(1), flags=re.I), um.group(2))
-    t = re.sub(r'[\s,;]*(?:(?:a\s+|just\s+a\s+)?(?:tiny|small|little|quick)\s+(?:practice|test)\s+run|cheers|ta|tia|thanks\s+a\s+lot)\s*[.!]*\s*$', '', t, flags=re.I)
+    t = re.sub(r'(?:[\s,;]+|^)(?:(?:a\s+|just\s+a\s+)?(?:tiny|small|little|quick)\s+(?:practice|test)\s+run|cheers|ta|tia|thanks\s+a\s+lot)\s*[.!]*\s*$', '', t, flags=re.I)   # a word of its own: "open meta" became "open me"
     t = re.sub(r'[\s,.!]*\b(?:please|pls|plz|thanks|thank you|thx|for me|kindly)\s*[.!]*\s*$', '', t, flags=re.I)
+    t = re.sub(r'(?:[\s,]+|^)asap(?:\s+(?:please|pls))?\s*[.!]*\s*$', '', t, flags=re.I)   # a word of its own, never the name @asap
     am = re.match(r'^(\d[\d.]*)\s*([A-Za-z][A-Za-z0-9]{1,9})\s*(?:->|→|=>)\s*([A-Za-z][A-Za-z0-9]{1,9})(?:\s*(?:->|→|=>)\s*(.+?))?\s*[.!]*$', t)
     if am:                                            # "0.17 sui -> usdsui -> ember savings": swap, then lend (2026-11-01)
         t = 'swap %s %s to %s' % am.group(1, 2, 3) + (' and lend it on %s' % re.sub(r'\s+(?:savings|vault|market)$', '', am.group(4), flags=re.I) if am.group(4) else '')
@@ -179,6 +231,11 @@ def tidy_wording(msg):
     t = re.sub(r'[\s,;]*(?:and\s+)?\b(?:leave|keep)\s+(?:the\s+|that\s+)?(?:[A-Za-z][A-Za-z0-9]{1,9}\s+)?(?:it\s+)?(?:loose\s+in\s+my\s+wallet|unlent)\b', ', keep it in my wallet', t, flags=re.I)
     t = re.sub(r'[\s,;]*(?:and\s+)?\b(?:leave|keep)\s+(?:the\s+|that\s+)?(?:[A-Za-z]+\s+){0,2}here\b', ', keep it in my wallet', t, flags=re.I)
     t = re.sub(r'[\s,;]*with\s+the\s+(?:result|output)\s+stay(?:ing|s)\s+in\s+(?:my|this|the)\s+wallet\b', ', keep it in my wallet', t, flags=re.I)
+    # a later step "… and put it in my wallet": it stays home. "put" / "deposit" / "add" are lend verbs, so it was lent on the best
+    # market (2026-11-26). Only after a step that brings money to the wallet (_HOME_STEP): "close my sui long and put it in my wallet"
+    # is a close and then a withdrawal, and "please put it back in my wallet" is still the undo question
+    t = re.sub(r"(?:\s*,\s*|\s+)(?:and\s+)?(?:then\s+)?\b(?:put|stick|park|place|drop|deposit|add)\s+(it|them|that|those|the\s+rest)\s+(?:back\s+)?(?:in|into|to|onto)\s+(?:my|the|this)\s+(?:own\s+)?wallet\b(?!\s*['’]s\b)",
+               lambda m: ', keep %s in my wallet' % m.group(1) if _home_step(m.string[:m.start()]) else m.group(0), t, flags=re.I)   # "… in my wallet's perps account" is perps
     t = verbless_order(' '.join(t.split()))
     t = ' '.join(t.split())
     t = re.sub(r'^(?:(?:can|could|would|will)\s+you\s+)(?:please\s+)?(?=(?:get|take|pull(?!\s+up)|withdraw|swap|convert|send|lend|deposit|move)\b)', '', t, flags=re.I)
@@ -196,6 +253,15 @@ def tidy_wording(msg):
     except Exception as exc:
         print('kivy perps_wording:', str(exc)[:160], flush=True)
     return t or msg
+
+
+# a step before "… and put it in my wallet" that brings money to the wallet (a withdrawal, a swap, money taken out), never a close or an order
+_HOME_STEP = re.compile(r'\b(?:withdraw|swap|convert|exchange|unstake|redeem|take|pull|get|move|bring|cash)\b', re.I)
+_NOT_HOME = re.compile(r'\b(?:clos(?:e|ing)|longs?|shorts?|orders?|positions?|stop|sl|tp|take[\s-]*profit|leverage|cancel)\b|\d\s*x\b', re.I)
+
+
+def _home_step(before):
+    return bool(_HOME_STEP.search(before)) and not _NOT_HOME.search(before)
 
 
 def verbless_order(t):
@@ -236,6 +302,7 @@ POLITE_ORDER_RE = re.compile(r'^\s*(?:could|can|would|will)\s+you\s+(?:please\s+
                              r'(?:\s+for\s+me)?(?:,?\s+please)?\s*\?\s*$', re.I)
 
 
+@keep_names
 def strip_filler(msg):
     """"ok send 1 usdc to …", "hey kivy swap …": the request without the greeting — only when an action follows, so a bare "yes" stays."""
     m = FILLER_RE.match(msg or '')
@@ -297,6 +364,8 @@ def chat_looks_secret(chat, run_min=12):
 from .readguard import G_LEND_MKT, G_STOP, G_VERB_RE, _gnum  # noqa: E402
 from .situations import LATER_RE  # noqa: E402
 from .wordings import plain_wording  # noqa: E402
-from .chainreads import ckey  # noqa: E402
+from .chainreads import all_balances, ckey  # noqa: E402
 from .lending import lend_token  # noqa: E402
 from .chains import chain_market  # noqa: E402
+from .perps import perp_account  # noqa: E402
+from .sends import XW  # noqa: E402

@@ -13,6 +13,7 @@ _JOB = {'lend': 'lend', 'deposit': 'lend', 'supply': 'lend', 'swap': 'swap', 'co
 _OPT_RE = re.compile(r'^\s*(?P<v>lend|deposit|supply|swap|convert|exchange|sell|withdraw|redeem)\s+'
                      r'(?P<a>\$?\d+(?:\.\d+)?\s*%?|all|half|max|everything|a\s+quarter|a\s+third|\d+\s*percent)\s+(?:of\s+)?(?:my\s+|the\s+)?'
                      r'(?P<c>[A-Za-z][A-Za-z0-9]{1,9})\b(?P<rest>.*)$', re.I)
+_STEPS = re.compile(r'\b(?:then|and\s+(?:lend|swap|send|deposit|put|keep)|perps?|(?:from|out\s+of|my)\s+(?:my\s+)?aftermath|margin|futures|collateral)\b|,\s*(?:lend|swap|send|deposit|put|keep)\b', re.I)
 _MONEY = re.compile(r'\b(?:lend|deposit|supply|swap|convert|exchange|sell|buy|withdraw|redeem|send|transfer|pay|move|long|short)\b', re.I)
 
 
@@ -23,6 +24,8 @@ def amount_choice(options, coin_of):
     for o in options or []:
         if not isinstance(o, dict):
             continue
+        if _STEPS.search(str(o.get('message') or '')):
+            return None                               # several steps, or perps money: never read as one lend / withdraw (2026-11-25)
         m = _OPT_RE.match(str(o.get('message') or ''))
         if not m:
             if _MONEY.search(str(o.get('message') or '')):
