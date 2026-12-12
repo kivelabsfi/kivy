@@ -43,7 +43,37 @@ function routeBlock(): string[] {
   try { const v = JSON.parse(readFileSync(process.env.KIVY_JSON_TEST || new URL('../knowledge/kivy.json', import.meta.url), 'utf8')).route_blocklist; return Array.isArray(v) ? v : []; }
   catch { return []; }
 }
-const withFee = (body: any) => { const f = revenueFee(), bl = routeBlock(); return { ...body, ...(f ? { externalFee: f } : {}), ...(bl.length ? { protocolBlacklist: bl } : {}) }; };
+const withFee = (body: any, block: string[] = []) => { const f = revenueFee(), bl = [...routeBlock(), ...block]; return { ...body, ...(f ? { externalFee: f } : {}), ...(bl.length ? { protocolBlacklist: bl } : {}) }; };
+
+// ── pools with a DAO fee (2026-12-03: the owner's "withdraw USDsui from Ember, swap to USDC, into perps" was stopped by check 1) ──
+// Some Aftermath pools carry a DAO fee (Aftermath's DaoFeePool: the pool's owner sets fee_bps and a fee_recipient address), paid
+// out of each trade in the coin that ENTERS the pool. Mid-route that is a coin the plan pays no one in (SUI on USDsui -> SUI ->
+// USDC), so the fee reaches an address the plan never names and check 1 refuses the plan ("another address (0x16838e02…) would
+// receive 389808 units of SUI"; the server's check 2 judges it the same way). Such a route is asked for once more without
+// Aftermath's pools, and that route is used when it gives at least 99.7% of the first one's output; otherwise the first stays
+// and the checks judge it as before. A DAO fee in the coin the user puts in is the user's own coin under the 1% rule: left as is.
+// (Above 1% — fee_bps > 100, seen only in sub-cent dust sweeps — check 1 refuses it: it measures the real payment, never fee_bps.
+// Aftermath's route answer carries no fee_bps (tbData: protocol, pool_initial_shared_version, lp_type, dao_fee_pool; 2026-12-04).)
+// A kept route whose DAO fee is paid in SUI (2026-12-04) is not used at all: check 1 always counts SUI as a coin the plan moves
+// (the network fee comes out of it), so a SUI fee to another address meets its 1%-of-what-was-approved rule, measured against
+// the small gas allowance, and the plan is refused (3 DEEP -> USDC went 100% through a pool charging 3%). The builder's own
+// route-only check can't catch it for the same reason (the gas SUI counts as planned). routeQuote throws a route error instead,
+// so routed() builds the swap with Cetus (its Aftermath adapter calls plain pools only: no DaoFeePool code in the SDK, checked
+// 2026-12-04); if Cetus fails too, the build fails like any route failure ("… (tried Aftermath, Cetus)"), never at check 1. Cetus is
+// skipped while Kivy takes a % swap fee (routed()).
+function daoHops(q: any, coinInType: string): any[] {   // DAO-fee hops whose fee is paid in a middle coin (not the coin put in)
+  const hops: any[] = [];
+  for (const r of q?.routes ?? []) for (const p of r?.paths ?? [])
+    if (p?.poolMetadata?.tbData?.dao_fee_pool === true && normType(String(p?.coinIn?.type ?? '')) !== normType(coinInType)) hops.push(p);
+  return hops;
+}
+export const daoMidHops = (q: any, coinInType: string): number => daoHops(q, coinInType).length;
+export const daoSuiHops = (q: any, coinInType: string): number =>   // of those, the ones that pay their fee in SUI
+  daoHops(q, coinInType).filter((p: any) => normType(String(p?.coinIn?.type ?? '')) === normType('0x2::sui::SUI')).length;
+export const daoFreeOk = (first: any, second: any): boolean =>   // the route without Aftermath's pools gives >= 99.7% of the first
+  routeOut(second) > 0n && routeOut(second) * 1000n >= routeOut(first) * 997n;
+const sameCoins = (q: any, body: any) =>
+  normType(String(q?.coinIn?.type ?? '')) === normType(body.coinInType) && normType(String(q?.coinOut?.type ?? '')) === normType(body.coinOutType);
 
 // ── swap routers (2026-10-26; Bluefin 7k dropped 2026-11-04: "we would do only aftermath and cetus") ──
 // Aftermath first. When its route fails (no route, or the test run aborts in the route — e.g. 1.3 USDC -> SUI aborted in
@@ -57,9 +87,12 @@ const ROUTER_NAME: Record<string, string> = { aftermath: 'Aftermath', cetus: 'Ce
 
 // tests only (tests/test_routers.py; command-line runs — the service never has this set): KIVY_ROUTER_FAULT="aftermath:abort,cetus:hang"
 // makes a router fail on purpose. Kinds: quote (no route), abort (the route aborts in the test run), hang (no answer), pkgs (the
-// route calls an unlisted program). "aftermath:abort@2" fails only the 2nd swap of a build.
+// route calls an unlisted program), dao (Aftermath's route counts as having a DAO-fee pool mid-route, so the route without
+// Aftermath's pools is asked for), daosui (Aftermath's route counts as keeping a DAO-fee pool paid in SUI, with no route without
+// one: the next router builds it). "aftermath:abort@2" fails only the 2nd swap of a build.
+const faultSpec = (r: string) => (process.env.KIVY_ROUTER_FAULT ?? '').split(',').map((x) => x.trim()).find((x) => x.startsWith(r + ':'));
 function fault(r: string, stage: 'quote' | 'trade'): Promise<never> | null {
-  const spec = (process.env.KIVY_ROUTER_FAULT ?? '').split(',').map((x) => x.trim()).find((x) => x.startsWith(r + ':'));
+  const spec = faultSpec(r);
   if (!spec) return null;
   const [kind, nth] = spec.slice(r.length + 1).split('@');
   const ctx = routerCtx.getStore();
@@ -131,15 +164,27 @@ export async function routeQuote(body: any): Promise<any> {
   const f = fault(r, 'quote'); if (f) await f;
   const amt = String(body.coinInAmount).replace('n', '');
   if (r === 'aftermath') {
-    const q: any = await afRouter('trade-route', withFee(body));
+    let q: any = await afRouter('trade-route', withFee(body));
     // the route must be for the plan's own coins (review scan B5, 2026-11-15: it was used as given — the card's numbers, the
     // minimum and Kivy's floor all come from this answer)
-    if (normType(String(q?.coinIn?.type ?? '')) !== normType(body.coinInType) || normType(String(q?.coinOut?.type ?? '')) !== normType(body.coinOutType))
-      throw routeError('Aftermath router: its route is for other coins than this plan');
+    if (!sameCoins(q, body)) throw routeError('Aftermath router: its route is for other coins than this plan');
+    const fspec = faultSpec('aftermath');
+    if (daoMidHops(q, body.coinInType) || fspec === 'aftermath:dao' || fspec === 'aftermath:daosui') {   // a DAO fee mid-route (above)
+      const q2: any = fspec === 'aftermath:daosui' ? null : await afRouter('trade-route', withFee(body, ['Aftermath'])).catch(() => null);
+      const use = !!q2 && sameCoins(q2, body) && !daoMidHops(q2, body.coinInType) && daoFreeOk(q, q2);
+      const sui = !use && (daoSuiHops(q, body.coinInType) > 0 || fspec === 'aftermath:daosui');   // kept, and paid in SUI: check 1 refuses it (above)
+      console.error(`route: DAO-fee pool mid-route -> ${use ? 'used the route without Aftermath pools' : sui ? 'its fee is paid in SUI, so the next router builds it' : 'kept it (no route without one within 0.3%)'}`);
+      if (sui) throw routeError('Aftermath router: its only route right now pays a fee in SUI to another address');
+      if (use) q = q2;
+    }
     return q;
   }
   if (r === 'cetus') {
-    const skip = [...CET.PYTH_ORACLE_BASED_DEXES, CET.CETUS_TIDE, CET.OBRIC, CET.SEVENK, CET.STEAMM_OMM, CET.STEAMM_OMM_V2, CET.METASTABLE];
+    // Aftermath's own pools are left out too (2026-12-04): Cetus quotes them without Aftermath's 0.05% protocol fee (vault
+    // 0xf194d9b1…, total_protocol_fee 5 bp), so each Aftermath hop paid ~4.9 bp under the quote and stable / staked-SUI swaps
+    // (5-10 bp slippage) aborted in router::confirm_swap_v3 (err_amount_out_slippage_check_failed, code 1). The backup only runs
+    // when Aftermath's own route failed, so it never needs Aftermath's pools. Undo once Cetus quotes the fee.
+    const skip = [...CET.PYTH_ORACLE_BASED_DEXES, CET.CETUS_TIDE, CET.OBRIC, CET.SEVENK, CET.STEAMM_OMM, CET.STEAMM_OMM_V2, CET.METASTABLE, CET.AFTERMATH];
     const providers = CET.getProvidersExcluding(skip).filter((p: string) => !blockedHas(p));
     let q: any;
     try { q = await within(cetus().findRouters({ from: body.coinInType, target: body.coinOutType, amount: amt, byAmountIn: true, providers }), 10_000, 'Cetus'); }

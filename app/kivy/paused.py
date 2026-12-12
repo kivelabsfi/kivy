@@ -238,7 +238,11 @@ _MK = {'navi-sui-yield': r'(?:navi\s+)?sui\s+high\s*yield', 'navi-sui-prime': r'
        'navi-prime': r'(?:navi\s+)?prime', 'navi': r'navi(?:\s+main)?'}
 _PLACE = r'(?:the\s+)?(?P<mk>%s)(?:\s+(?:vault|market))?' % '|'.join(_MK.values())
 _LEAD = r"(?:(?:please|pls|can\s+i|can\s+you|could\s+i|how\s+(?:do|can)\s+i|why\s+can'?t\s+i|i\s+(?:want|need)\s+to|i'?d\s+like\s+to|let\s+me)\s+)*"
-_AMT = r'(?:(?:all|everything|half|max|my|the|of|it|money|funds|\$?\d[\d.]*%?|(?P<coin>[A-Za-z]{2,10}))\s+)*?'
+# The words before the place, each read ONE way (2026-12-04): a listed word is never also tried as the coin, or a failing match costs
+# 2^words ("withdraw my my my …", 80 characters: ~6 s of CPU while a market is paused; this runs on every message). The listed word is
+# tried first anyway, and as the coin it ends at the same place, so the match is the same.
+_AMT_WORDS = r'all|everything|half|max|my|the|of|it|money|funds'
+_AMT = r'(?:(?:' + _AMT_WORDS + r'|\$?\d[\d.]*%?|(?P<coin>(?!(?:' + _AMT_WORDS + r')\s)[A-Za-z]{2,10}))\s+)*?'
 _END = r'(?:\s+(?:please|pls|now|today))?\s*[?.!]*\s*$'
 _OUT = re.compile(r'(?i)^\s*' + _LEAD + r'(?:withdraw|redeem|unlend|pull|take|get|move|exit|remove)\s+' + _AMT + r'(?:(?:out|back)\s+)?(?:from|of|out\s+of)\s+' + _PLACE + _END)
 _IN = re.compile(r'(?i)^\s*' + _LEAD + r'(?:lend|deposit|supply|put|park|invest|add|top\s*up|move)\s+' + _AMT + r'(?:from\s+(?:my\s+)?wallet\s+)?(?:on|in|into|to|with|at)\s+' + _PLACE + _END)
@@ -369,13 +373,14 @@ def upgrade_short(key):
 
 
 # ── a builder's typed failure, worded (the door, kivy/upstream.py, calls failure_text on every failed answer) ──
-TYPED = ('paused', 'ops', 'op', 'seen', 'upgrade', 'stage', 'limit', 'restricted')   # the fields (builder guard.ts TYPED)
+TYPED = ('paused', 'ops', 'op', 'seen', 'upgrade', 'stage', 'limit', 'restricted', 'vault_short')   # the fields (builder guard.ts TYPED)
 
 
 def typed(o):
     """True for a builder answer that is a typed failure: a pause, a protocol updating its contracts, NAVI's withdrawal limit, a wallet
-    NAVI restricted."""
-    return isinstance(o, dict) and o.get('ok') is False and any(o.get(k) for k in ('paused', 'upgrade', 'limit', 'restricted'))
+    NAVI restricted, a NAVI vault that can't pay it without its fee (vault_short, 2026-12-08: the builder's own sentence is kept — said
+    alone in a chat answer, never inside "I couldn't prepare …")."""
+    return isinstance(o, dict) and o.get('ok') is False and any(o.get(k) for k in ('paused', 'upgrade', 'limit', 'restricted', 'vault_short'))
 
 
 def failure_text(o, coin=None):
@@ -459,7 +464,7 @@ def unlisted(tx, bad, path='', req=None):
 
 def failure(out, default='could not build'):
     """A failed build's JSON answer: the error and, for a typed failure, its fields (paused / ops / op / seen, upgrade / stage, limit,
-    restricted) — tests and agents read the field, never the sentence."""
+    restricted, vault_short) — tests and agents read the field, never the sentence."""
     o = {'error': (out or {}).get('error') or default}
     for k in TYPED:
         if isinstance(out, dict) and out.get(k) is not None:

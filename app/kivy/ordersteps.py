@@ -46,16 +46,19 @@ does) unless more follows the order. Each part gets code_answer's last look too.
 # the send reader), both after the read guard has seen the whole message. Each part gets the answer it gets when typed alone: _part
 # runs it through code_answer, the ONE chat order (server.py hands it in), so every reader, guard and last look sees that part on its
 # own. The other reader modules are imported at the END (they import each other in a cycle).
+from bisect import bisect_left, bisect_right
 import re
 from . import perpwords as PERPWORDS
 from .config import K
 from .intentwords import QUESTION_RE
-from .patterns import MKT_SPACE_RE, NAME_SPAN_RE
+from .patterns import MKT_SPACE_RE, NAME_SPAN, NAME_SPAN_RE
 
 code_answer = None         # server.py's (the ONE chat order): set by server.py once it is defined (a module never imports server.py)
 
-# words in front of a step: "please", "ok", "also", "i want to", "can you" (tidy_wording keeps some of them)
-_LEAD = (r"(?:(?:please|pls|plz|ok|okay|so|now|hey|hi|kivy|also|first|and|then|afterwards|later|next|finally|lastly)[\s,]+)*"
+# words in front of a step: "please", "ok", "also", "i want to", "can you" (tidy_wording keeps some of them). *+: the run of them is
+# never given back word by word — none of them starts what may follow (a verb, a side, a market word followed by its side), so the
+# match is the same, and a run of "and, and, …" before every cut is read once each time, not twice (2026-12-04)
+_LEAD = (r"(?:(?:please|pls|plz|ok|okay|so|now|hey|hi|kivy|also|first|and|then|afterwards|later|next|finally|lastly)[\s,]+)*+"
          r"(?:(?:can|could|would)\s+you\s+(?:please\s+)?|i\s+(?:want|wanna|would\s+like|need)\s+to\s+|i'?d\s+like\s+to\s+|let'?s\s+)?")
 # a money step's verb: the send reader's (sends.SEND_VERB_RE, typos too), the swap reader's (patterns.SWAP_VERB_RE: swap, convert,
 # trade, exchange; "change 2 sui to usdc" and "turn 2 sui into usdc" are swaps too), lending, withdrawals, staking, claims
@@ -133,7 +136,8 @@ _BARE_ORDER = re.compile(r'(?<=\S)\s+(?=(?:go\s+|open\s+(?:a\s+|an\s+)?)?(?:long
 # … or long sui, what's smarter", "… so he can go long"
 _JOIN_WORDS = {'to', 'or', 'and', 'then', 'can', 'could', 'will', 'would', 'should', 'might', 'may', 'must', 'i', 'we', 'you', 'he', 'she',
                'they', 'not', 'go', 'gonna', 'wanna', 'want', 'be', 'is', 'are', 'am', 'was', 'were'}
-_LAST_FIRST = re.compile(r'[\s,]+(?:first|before\s+that|beforehand)\s*[.!]*\s*$', re.I)   # "… but send 5 usdc to bob.sui first"
+_LAST_FIRST = re.compile(r'(?<![\s,])[\s,]+(?:first|before\s+that|beforehand)\s*[.!]*\s*$', re.I)   # "… but send 5 usdc to bob.sui first"; starts
+# where its run of spaces and commas starts (the same match: the word never starts with one), not again from each of them (2026-12-04)
 _SIDE = re.compile(r'\b(?:long|short|buy|sell|ape)\b', re.I)
 _OTHER_JOB = re.compile(r'\b(?:close(?!\s+(?:enough|call|to|by)\b)|cancel|reduce|flip|reverse|borrow\w*|loan)\b', re.I)
 # a job on an open position said with the order ("long eth $10 and close my btc long then send 5 usdc to bob.sui"): its own part, named in
@@ -165,8 +169,8 @@ _PERPS_PLACE = re.compile(r'\b(?:in|into|to|on|onto)\s+(?:my\s+|the\s+|your\s+)?
                           r'|\b(?:fund|top\s*up|refill)\s+(?:my\s+|the\s+|your\s+)?(?:aftermath\s+)?' + _PERPS_WORD + r'\b', re.I)
 # a send said with a verb the send reader doesn't read: said as "send <amount> to <name>" (review 2026-11-28: "chuck 5 usdc to bob.sui"
 # and "fund bob.sui with 5 usdc then long sui $10" became a USDC menu or a perps deposit, and the send was lost)
-_ODD_SEND = re.compile(r'^(\s*)(?:chuck|add|fund|top\s*up|topup|refill)\s+(?:(?P<a>.+?)\s+(?:to|over\s+to|into)\s+(?P<n>' + NAME_SPAN_RE.pattern + r')'
-                       r'|(?P<n2>' + NAME_SPAN_RE.pattern + r')\s+with\s+(?P<a2>.+?))(?=\s*$)', re.I)
+_ODD_SEND = re.compile(r'^(\s*)(?:chuck|add|fund|top\s*up|topup|refill)\s+(?:(?P<a>.+?)\s+(?:to|over\s+to|into)\s+(?P<n>' + NAME_SPAN + r')'
+                       r'|(?P<n2>' + NAME_SPAN + r')\s+with\s+(?P<a2>.+?))(?=\s*$)', re.I)
 # a question tag at the end is no part to say again (the cards are the approval); any other question at the end is said back
 _TAG_RE = re.compile(r"(?:^|(?<=[\s,;!?]))(?:is\s+(?:that|this|it)\s+(?:ok(?:ay)?|possible|fine|alright|cool)|ok(?:ay)?|right|correct|alright|"
                      r"(?:can|could|would)\s+you(?:\s+do\s+(?:that|it|this))?(?:\s+for\s+me)?|(?:would|does|will)\s+that\s+work|"
@@ -367,18 +371,40 @@ def _done(m, t):
     return '%s you %s' % (m.group('o'), _TENSE.get(v, re.sub(r'\s+', ' ', m.group('v'))))
 
 
+# _comma's quick checks (2026-12-04): the letters a step or a job before the order must hold (is_step: a money verb, or sell / buy;
+# _JOB_RE: a job word; no word edges asked, so a cut ending mid-text cannot hide one), and the order's side words
+_MAYBE_STEP = re.compile(_VERB + r'|close|cancel|reduce|flip|reverse|sell|buy', re.I)
+_SIDE_WORD = re.compile(r'\b(?:long|short)\b', re.I)
+
+
 def _comma(t):
     """t with a comma where an order follows a money step's own words with nothing between (_BARE_ORDER) — "lend 5 usdc on navi long
     sui $10" -> "lend 5 usdc on navi, long sui $10"; a recipient's name ("long.sui") is never an order, and the order names its market
     after its side word ("top up the margin on my sui long with 5 usdc" is a position; "swap my sui long to btc long" no order)."""
     names = [(m.start(), m.end()) for m in NAME_SPAN_RE.finditer(t)]
     starts = {e for _, e, _ in _cuts(t)}             # "… on navi then short …": a separator is there already
+    seps = None
     for m in _BARE_ORDER.finditer(t):
         if m.end() in starts or any(a <= m.end() < b for a, b in names):
             continue
         head, rest = t[:m.start()], t[m.end():]
         prev = re.search(r"([A-Za-z']+)\W*$", head)
         if prev and prev.group(1).lower() in _JOIN_WORDS:
+            continue
+        # Two quick checks that only skip what the full check below refuses, without cutting head and rest again for every side word
+        # ("long eth long eth …", 2,000 characters: ~1 s of CPU, 2026-12-04): (1) no step or job letters before the order; (2) two side
+        # words or more before the first separator after the order (the order's own words reach at least that far: a separator match
+        # starting after m.end() reads the same there as in rest — rest starts with a letter after a space — and a match of the whole
+        # text that runs across m.end() gives no bound, so then nothing is skipped).
+        if not _MAYBE_STEP.search(t, 0, m.start()):
+            continue
+        if seps is None:
+            seps = [(x.start(), x.end()) for x in SEP_RE.finditer(t)]
+            sep_end = [x[1] for x in seps]
+            side_s, side_e = zip(*[w.span() for w in _SIDE_WORD.finditer(t)]) if _SIDE_WORD.search(t) else ((), ())
+        k = bisect_right(sep_end, m.end())               # the first match of the whole text that ends after m.end()
+        low = len(t) if k == len(seps) else seps[k][0] if seps[k][0] >= m.end() else m.end()
+        if bisect_right(side_e, low) - bisect_left(side_s, m.end()) >= 2:
             continue
         cs, rc = [e for _, e, _ in _cuts(head)], _cuts(rest)
         own = rest[:rc[0][0]] if rc else rest        # the order's own words, its market after the side word, one side only
@@ -591,11 +617,15 @@ def _with(r, line, lead):
 def _part(text, address, history):
     """The answer one part gets when typed alone: code_answer's (its wording, typo and paused-market steps, every reader, the intent
     reader, and the last look — perps money is never a wallet card or a wallet send). None when it would go to the AI."""
+    from . import chains as CH                        # (the move-in reading checks the whole message, never this part alone: chains.movein_top)
+    h0, CH._MOVEIN_SEEN.hold = getattr(CH._MOVEIN_SEEN, 'hold', 0), 1
     try:
         return code_answer(text, list(history or []), address)[0]
     except Exception as exc:
         print('kivy ordersteps: %s' % str(exc)[:160], flush=True)
         return None
+    finally:
+        CH._MOVEIN_SEEN.hold = h0
 
 
 def _keep_asks(w, keep):

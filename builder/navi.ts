@@ -10,6 +10,8 @@
  * handed to NAVI's libraries (libWallets).
  * A NAVI withdrawal's price refresh is built here (naviRefresh, fix package 6, 2026-11-17), never with Pyth's own update step:
  * Pyth and Wormhole stay off Kivy's allowlist (the owner's D1); a coin NAVI's oracle then can't price is named and the build refused.
+ * A vault withdrawal its default market can't pay comes from another market of the vault, only with fee_ok (vaultFromMarket; the
+ * choice and the calls: navivault.ts, 2026-12-08).
  */
 import { Transaction, coinWithBalance } from '@mysten/sui/transactions';
 import { deriveDynamicFieldID, normalizeSuiAddress } from '@mysten/sui/utils';
@@ -18,6 +20,7 @@ import * as vault from '@naviprotocol/vault';
 import { grpc } from './chain.ts';
 import { normType } from './txfacts.ts';
 import { allowedPkgs, byKey, type Coin, coinMeta, HALT, KIVY_COINS, lendFee, type LendStep, type Market, MARKETS, type Reward, settle, SUI_T, SUI_VAULT_MARKETS, takeLendFee, USDC, VARIANT_OF, webIcon } from './core.ts';
+import { capFree, freeOf, marketWithdraw, ownedOf, payRefusal, pctOf, pickMarket, sdkPays, shortError, shortRefusal, type VaultReceipt, type VaultState, vaultState } from './navivault.ts';
 import { type Warm, WARM, warmAhead, warmGet } from './warm.ts';
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════════════════
@@ -84,7 +87,10 @@ export function vaultPositions(addr: string) {
 
 export async function naviRewards(addr: string): Promise<Reward[]> {
   libNote(addr);
-  const rw: any[] = ((await navi.getUserAvailableLendingRewards(addr, { disableCache: true, client: grpc } as any)) as any[]).filter((r) => Number(r.userClaimableReward) > 0);
+  // (lending 2.2.2 also lists rewards of a NAVI Multiply AccountCap — accountCap set, no emodeId: their claim needs
+  // claim_reward_with_account_cap, which the call rules don't allow, so they stay out and the claim stays the wallet's, as with 2.0.12)
+  const rw: any[] = ((await navi.getUserAvailableLendingRewards(addr, { disableCache: true, client: grpc } as any)) as any[])
+    .filter((r) => Number(r.userClaimableReward) > 0 && !(r.accountCap && r.emodeId == null));
   return Promise.all(rw.map(async (r) => {
     const t = navi.normalizeCoinType(r.rewardCoinType); const m = await coinMeta(t);
     return { market: 'navi', coinType: t, symbol: m.symbol, amount: Number(r.userClaimableReward), usd: 0, raw: r };
@@ -376,10 +382,12 @@ export async function pythOld(feeds: any[]): Promise<any[]> {
 
 // which of these coins NAVI's oracle still can't price after a refresh WITHOUT Pyth's step: one simulated transaction, nothing
 // signed — the refresh, then the getter NAVI's withdrawal itself reads (calculator::calculate_value -> oracle::get_token_price;
-// "not valid" = abort 1502). A coin with a second source (Supra) is priced; one with neither is returned.
-export async function unpriced(o: any, feeds: any[], addr: string): Promise<any[]> {
+// "not valid" = abort 1502). A coin with a second source (Supra) is priced; one with neither is returned. market: whose config the
+// trial refresh uses (a vault withdrawal from another market: that market's, the same oracle o it then reads — review 2026-12-08);
+// none = NAVI's main market, as before.
+export async function unpriced(o: any, feeds: any[], addr: string, market?: string): Promise<any[]> {
   const tx = new Transaction(); tx.setSender(addr);
-  await within((navi as any).updateOraclePricesPTB(tx, feeds, { client: grpc, updatePythPriceFeeds: false }), "NAVI's price refresh");
+  await within((navi as any).updateOraclePricesPTB(tx, feeds, { client: grpc, updatePythPriceFeeds: false, ...(market ? { market } : {}) }), "NAVI's price refresh");
   const n0 = (tx.getData().commands as any[]).length;
   for (const f of feeds) tx.moveCall({ target: `${o.packageId}::oracle::get_token_price`, arguments: [tx.object('0x6'), tx.object(o.priceOracle), tx.pure.u8(f.oracleId)] });
   const r: any = await within((grpc as any).core.simulateTransaction({ transaction: tx, checksEnabled: false, include: { effects: true, commandResults: true } }), "NAVI's price check");
@@ -450,7 +458,8 @@ export async function vaultDeposit(tx: Transaction, m: Market, C: Coin, coin: an
   const vt = v.assets?.baseCoin?.coinType;
   if (!vt || normType(vt) !== normType(C.type)) throw new Error(`${m.name} takes ${v.assets?.baseCoin?.symbol ?? 'another coin'}, not ${C.sym}`);
   const value = tx.moveCall({ target: '0x2::coin::value', typeArguments: [C.type], arguments: [coin] });
-  await vault.depositPTB(tx, v, addr, value as any, { coin, client: grpc } as any);
+  await freshVault(v, m);
+  await vault.depositPTB(tx, v, addr, value as any, { coin, client: grpc } as any).catch(vaultSetup(m));
 }
 
 // build()'s NAVI lending step (lending.ts): a deposit, or a withdrawal after NAVI's oracle update; returns the amount
@@ -491,22 +500,129 @@ export async function vaultLend(L: LendStep): Promise<number> {
     takeLendFee(tx, coin, tb(amount));
     await vaultDeposit(tx, m, C, coin, addr);
   } else if (action === 'deposit') {
-    await vault.depositPTB(tx, v, addr, String(amount), { useGasCoin: C.type === SUI_T, client: grpc } as any);
+    await freshVault(v, m);
+    await vault.depositPTB(tx, v, addr, String(amount), { useGasCoin: C.type === SUI_T, client: grpc } as any).catch(vaultSetup(m));
   } else {
     const pos = await vaultPosition(m, addr);
     if (pos.usdc <= 0) throw new Error(`No ${C.sym} in ${m.name}`);
     if (all) amount = pos.usdc;
+    // Which market pays (2026-12-08): NAVI's library always withdraws from the vault's default market, which can run nearly dry while
+    // the vault's other markets hold the money (High Yield: 0.1455 USDC vs 2.4 million — every withdrawal over that aborted, 10002).
+    // The vault and the wallet's receipts read fresh (the fresh read also renews the library's 5-minute copy, which its steps reuse).
+    const [info, rcs] = await Promise.all([within(vault.navi.getVaultInfo(v, { client: grpc, disableCache: true } as any) as Promise<any>, `${m.name}'s vault read`),
+                                           within(vault.navi.getVaultReceipts(v, addr, { client: grpc } as any) as Promise<VaultReceipt[]>, `${m.name}'s receipts read`)]);
+    const cap = vaultFault(), st = cap == null ? vaultState(info) : capFree(vaultState(info), cap), want = all ? null : tb(amount);
+    if (!sdkPays(st, rcs, want)) return await vaultFromMarket(L, v, st, rcs, want);
     // NAVI's vault library refreshes the vault coin's price itself, WITH Pyth's step when its Pyth price on chain is over 30 s old
     // (no way to turn it off): said plainly before building, and caught after it if the price aged in between (the owner's D1)
     const feeds = ((await naviConfig())?.oracle?.feeds ?? []).filter((f: any) => normType(String(f.coinType ?? '')) === normType(C.type));
     if ((await pythOld(feeds)).length) throw new Error(vaultBlocked(C.sym));
     const n0 = (tx.getData().commands as any[]).length;
     const w: any = await vault.withdrawPTB(tx, v, addr, all ? { kind: 'all' } as any : { kind: 'amount', amount: String(amount) } as any,
-                                           (keep ? { disableAutoTransfer: true, client: grpc } : { client: grpc }) as any);
+                                           (keep ? { disableAutoTransfer: true, client: grpc } : { client: grpc }) as any)
+      .catch((e: any) => {                     // (0.2.0: the idle coins ran low between Kivy's read and the SDK's own — a plain typed refusal)
+        if (e?.code !== 'INSUFFICIENT_LIQUIDITY') return vaultSetup(m)(e);
+        const av = /^\d{1,30}$/.test(String(e?.details?.availableAmount ?? '')) ? BigInt(e.details.availableAmount) : 0n;
+        throw shortError(payRefusal(m.name, C.sym, C.dec, av, L.several), m.key);
+      });
     if (pythSteps(tx, n0)) throw new Error(vaultBlocked(C.sym));
     if (keep) { if (!w?.coin) throw new Error(`${m.name} can't withdraw-and-swap in one go`); keep.push(w.coin); }
   }
   return amount;
+}
+
+// The vault object read fresh before a deposit: NAVI's vault library (0.2.0) picks the deposit's market from its 5-minute copy of the
+// vault (getVaultMarketTarget — the default market, or with the idle reserve as default, 0x0 since 2026-12-11, the first Active vault
+// market NAVI lists, the coins then staying idle in the vault), and a fresh read renews that copy: the cache key is the vault and the
+// read's options less client, disableCache and cacheTime, and the deposit's read passes the client only. (A withdrawal with keep passes
+// disableAutoTransfer too, so it prices from its own copy, up to 5 minutes old — an older share price only plans less.)
+async function freshVault(v: any, m: Market) {
+  await within(vault.navi.getVaultInfo(v, { client: grpc, disableCache: true } as any) as Promise<any>, `${m.name}'s vault read`);
+}
+
+// NAVI's vault library refusing the vault's own setup (VAULT_CONFIG_INVALID — 2026-12-11 every NAVI Prime / High Yield build said
+// "Vault 0x908c… configuration is invalid: default pool was not found", ids and all): plain words, never NAVI's object ids
+const vaultSetup = (m: Market) => (e: any): never => {
+  if (e?.code === 'VAULT_CONFIG_INVALID') throw new Error(`NAVI is changing ${m.name}'s setup right now, so this can't be prepared — try again later.`);
+  throw e;
+};
+
+// tests only (tests/test_navivault_20261208.py): the vault counts as paying at most this much with no penalty (base units), so the
+// other-market path is built on vaults whose default market holds the money — 'default-short' = nothing, 'default-cap=N' = N (the
+// free part first, the rest from another market); null = no fault
+const vaultFault = (): bigint | null => {
+  for (const x of (process.env.KIVY_VAULT_FAULT ?? '').split(',').map((y) => y.trim())) {
+    if (x === 'default-short') return 0n;
+    const n = /^default-cap=(\d{1,20})$/.exec(x);
+    if (n) return BigInt(n[1]);
+  }
+  return null;
+};
+
+// The vault's markets NAVI's own API lists, with their market's config: key -> { cfg, pool }. Kept only when that config's Storage and
+// incentive objects are the ones the vault itself names for the market (navi_vault::check_market_info refuses others, abort 10017),
+// so a withdrawal from another market uses NAVI's own objects and price oracle. (2026-12-08: High Yield's biggest market, 2 million
+// USDC, was not in NAVI's list; lending 2.2.2's market list, 2026-12-11, names it — eearn-usdc — so it is known now and, holding the
+// most at the same 2%, the one picked.)
+async function knownMarkets(st: VaultState, T: string): Promise<Map<string, { cfg: any; pool: any }>> {
+  const pools: any[] = await within((navi as any).getPools({ markets: Object.keys((navi as any).MARKETS ?? { main: 0 }), cacheTime: 60_000 }), "NAVI's pool list");
+  const out = new Map<string, { cfg: any; pool: any }>();
+  const same = (a: any, b: string) => !!a && normalizeSuiAddress(String(a)) === b;
+  for (const mk of st.markets) {
+    const pool = (pools ?? []).find((p: any) => same(p?.contract?.pool, mk.key) && normType(String(p.suiCoinType ?? p.coinType ?? '')) === normType(T));
+    if (!pool) continue;
+    const cfg: any = await within((navi as any).getConfig({ market: pool.market, cacheTime: WARM.ttl }) as Promise<any>, "NAVI's config").catch(() => null);
+    if (cfg?.priceOracle && cfg.oracle?.packageId && same(cfg.storage, mk.storage) && same(cfg.incentiveV2, mk.incV2) && same(cfg.incentiveV3, mk.incV3))
+      out.set(mk.key, { cfg, pool });
+  }
+  return out;
+}
+
+// The price refresh before a withdrawal from another market of a vault: the vault coin's feed through that market's oracle, never
+// Pyth's step (D1) — as naviRefresh: a Pyth price over 30 s old is fine when NAVI's oracle still prices the coin (its second source),
+// else refused before building
+async function vaultRefresh(tx: Transaction, k: { cfg: any; pool: any }, C: Coin, addr: string) {
+  const o = k.cfg.oracle;
+  const feeds: any[] = navi.filterPriceFeeds(o?.feeds ?? [], { pools: [k.pool] } as any);
+  if (!feeds.length) throw new Error(`NAVI's price list does not name ${C.sym} right now, so this withdrawal can't be prepared — try again in a minute.`);
+  const old = await pythOld(feeds);
+  if (old.length && (await unpriced(o, old, addr, k.pool.market)).length) throw new Error(vaultBlocked(C.sym));
+  const n0 = (tx.getData().commands as any[]).length;
+  await within((navi as any).updateOraclePricesPTB(tx, feeds, { client: grpc, market: k.pool.market, updatePythPriceFeeds: false }), "NAVI's price refresh");
+  const added = (tx.getData().commands as any[]).slice(n0), pkg = normalizeSuiAddress(o.packageId);
+  if (added.length !== feeds.length || !added.every((c) => c.MoveCall && normalizeSuiAddress(c.MoveCall.package) === pkg && c.MoveCall.module === 'oracle_pro'))
+    throw new Error("NAVI's price refresh could not be prepared, so this withdrawal can't be — try again in a minute.");
+}
+
+// A vault withdrawal its default market can't pay (2026-12-08): what the vault pays at no fee first, then the rest from the market
+// navivault.ts pickMarket chooses, built as the library's withdrawPTB builds it — the price refresh (each market's oracle, no Pyth
+// step), the library's own market sync and reward steps, then the navi_vault::withdraw calls (marketWithdraw). That market's penalty
+// (2% on all four vaults today, on its part only) is taken only when the request says yes to it (L.feeOk, compose fee_ok); otherwise
+// refused before building with what the vault pays now, and a payout no single market covers with the free part is refused with the
+// most it pays (never a part of it). Both refusals are typed (vault_short, op: shortError) so the release gate can check them against
+// the chain. Returns the amount paid (an 'all': the planned parts, without the sweeps).
+async function vaultFromMarket(L: LendStep, v: any, st: VaultState, rcs: VaultReceipt[], want: bigint | null): Promise<number> {
+  const { addr, m, C, tx, give } = L;
+  const known = await knownMarkets(st, C.type);
+  const pick = pickMarket(st, rcs, want, new Set(known.keys()));
+  const own = ownedOf(st, rcs), free = freeOf(st) < own ? freeOf(st) : own;
+  if (pick.kind === 'short')
+    throw shortError(L.feeOk ? shortRefusal(m.name, C.sym, C.dec, pick.most, pick.pen > 0n ? pctOf(pick.pen) : null) : payRefusal(m.name, C.sym, C.dec, free, L.several), m.key);
+  if (pick.fee > 0n && !L.feeOk) throw shortError(payRefusal(m.name, C.sym, C.dec, free, L.several), m.key);
+  vault.checkVaultAccepts(v, 'withdraw');                // the library's own check of NAVI's listed status
+  const other = pick.plans.some((p) => !p.dflt), dflt = pick.sweeps.length > 0 || pick.plans.some((p) => p.dflt);
+  const k = other ? known.get(pick.m.key) : undefined, d = dflt ? known.get(st.def) : undefined, dm = st.markets.find((x) => x.key === st.def);
+  if ((other && !k) || (dflt && (!d || !dm))) throw new Error(`${m.name}'s markets could not be read right now, so this withdrawal can't be prepared — try again in a minute.`);
+  if (k) await vaultRefresh(tx, k, C, addr);
+  if (d && (!k || normalizeSuiAddress(d.cfg.priceOracle) !== normalizeSuiAddress(k.cfg.priceOracle))) await vaultRefresh(tx, d, C, addr);   // one oracle today
+  const n0 = (tx.getData().commands as any[]).length;
+  await within(vault.navi.syncMarketBalancePTB(tx, v, { client: grpc } as any), "NAVI's vault sync");          // every market, as the contract requires
+  await within(vault.navi.collectNaviRewardsPTB(tx, v, { client: grpc } as any), "NAVI's vault rewards");
+  const coin = marketWithdraw(tx, v, pick.plans, pick.sweeps, k ? { ...pick.m, oracle: k.cfg.priceOracle } : null, d && dm ? { ...dm, oracle: d.cfg.priceOracle } : null);
+  if (pythSteps(tx, n0)) throw new Error(vaultBlocked(C.sym));
+  give(coin);
+  if (pick.fee > 0n) L.fee = { pct: Number(pctOf(pick.m.penalty)), amount: Number(pick.fee) / 10 ** C.dec };
+  return want == null ? Number(pick.payout) / 10 ** C.dec : L.amount;
 }
 
 // every coin NAVI lending lists, each passed to add() — knownCoins() in lending.ts

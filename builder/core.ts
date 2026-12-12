@@ -4,7 +4,7 @@
  * tiers, swap + lend fees), the allowlist + call rules (kivy_pkgs.json), one-lookup-per-request reads, and simulate() — the dry
  * run every build ends with (gas budget, wallet SUI check, expiry, route-only check).
  * Called by: every other builder module and builder.ts. Imports guard.ts only (plain rules, no state). Who imports whom (one way, no cycles):
- *   core -> guard     suilend.ts, navi.ts -> core     lending.ts -> core, suilend, navi     routers.ts -> core, guard, suilend (slPkg, tests only)
+ *   core -> guard     suilend.ts, navi.ts -> core (navi.ts -> navivault.ts, which imports none)     lending.ts -> core, suilend, navi     routers.ts -> core, guard, suilend (slPkg, tests only)
  *   perps.ts -> core, routers       compose.ts -> core, lending, routers, perps       builder.ts -> all of them
  * State kept here: the allowlist cache (_pkgs, 30 s), the epoch (10 min), coin metadata, and two per-request contexts:
  * readCtx (shared reads, sharedRead()) and routerCtx (the router a build is on: routers.ts sets it, simulate() reads it).
@@ -74,9 +74,12 @@ export const fromBase = (x: any) => Number(x) / 10 ** DEC;
 
 export type Coin = { type: string; dec: number; sym: string };
 // one lend / withdraw step of build() (lending.ts), handed to a protocol adapter (suilendLend, naviLend, vaultLend): it adds its
-// calls to tx and returns the amount (an 'all' withdrawal returns what was lent)
+// calls to tx and returns the amount (an 'all' withdrawal returns what was lent). feeOk: the request says yes to a NAVI vault
+// paying from a market with a penalty (fee_ok); fee: that penalty, set by the adapter when it took one (navivault.ts, 2026-12-08);
+// several: one of several withdrawals in one transaction (a refusal then says to leave it out)
 export type LendStep = { addr: string; m: Market; C: Coin; tx: Transaction; tb: (x: number) => bigint; fb: (x: any) => number;
-  give: (c: any) => void; amount: number; all: boolean; action: string; keep?: any[] };
+  give: (c: any) => void; amount: number; all: boolean; action: string; keep?: any[]; feeOk?: boolean; fee?: { pct: number; amount: number };
+  several?: boolean };
 export const SUI_T = normType('0x2::sui::SUI');
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════════════════

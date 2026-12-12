@@ -89,28 +89,29 @@
  *   chain.ts    Kivy's Sui chain connection: ONE provider list with failover, used by two processes
  *   txfacts.ts  what a signed transaction really did, read from the chain (check 2's evidence), a transaction's shape, plus the coin-type normaliser.
  *   guard.ts    the builder's own fail-closed rules on what a built transaction does: typed failures, the perps event table, the object rule.
- *     [S23]    16-127   TYPED FAILURES: what failed, from the error object (step, program, module) — route failure or not, without reading error text
- *     [S24]   128-237   PERPS EVENT TABLE: per perps command: the events the chain may show, and how many; anything else is refused (default refuse)
- *     [S25]   238-264   OBJECT RULE: nothing of the wallet's that is not a coin leaves it; nothing that is not a coin is made for someone else
+ *     [S23]    16-129   TYPED FAILURES: what failed, from the error object (step, program, module) — route failure or not, without reading error text
+ *     [S24]   130-239   PERPS EVENT TABLE: per perps command: the events the chain may show, and how many; anything else is refused (default refuse)
+ *     [S25]   240-266   OBJECT RULE: nothing of the wallet's that is not a coin leaves it; nothing that is not a coin is made for someone else
  *   core.ts     shared by every builder module: constants, markets, units, kivy.json settings, allowlist + call rules, simulate().
- *     [S1]    26-82    SETUP: the release id, the allowlist path, token constants, the lending markets Kivy supports, unit helpers, the Coin type
- *     [S2]    83-136   KIVY.JSON SETTINGS: coins, slippage tiers, coin versions, Kivy's swap + lend fees (knowledge/kivy.json)
- *     [S3]   137-198   ALLOWLIST + CALL RULES: kivy_pkgs.json packages, call rules and shared values (re-read every 30 s), the treasury address
- *     [S4]   199-265   SHARED READS + SMALL HELPERS: one chain lookup per request (shared), coin balance / metadata, settle(), the coin Kivy built (coinArg)
- *     [S5]   266-439   SIMULATE: the current epoch, simulate() (dry run + gas budget + expiry) and the route-only check it runs on every build
+ *     [S1]    26-85    SETUP: the release id, the allowlist path, token constants, the lending markets Kivy supports, unit helpers, the Coin type
+ *     [S2]    86-139   KIVY.JSON SETTINGS: coins, slippage tiers, coin versions, Kivy's swap + lend fees (knowledge/kivy.json)
+ *     [S3]   140-201   ALLOWLIST + CALL RULES: kivy_pkgs.json packages, call rules and shared values (re-read every 30 s), the treasury address
+ *     [S4]   202-268   SHARED READS + SMALL HELPERS: one chain lookup per request (shared), coin balance / metadata, settle(), the coin Kivy built (coinArg)
+ *     [S5]   269-442   SIMULATE: the current epoch, simulate() (dry run + gas budget + expiry) and the route-only check it runs on every build
  *   warm.ts     the keep-warm cache rule: reloaded in the background just before it expires, the old copy served meanwhile.
  *   suilend.ts  the Suilend adapter: every call into the Suilend SDK (markets, reserves, accounts, rewards).
  *     [S6]    18-306   SUILEND: the Suilend SDK: markets loaded (cached 60 s), reserves, accounts (one per coin), rewards; then the adapter lending.ts calls
+ *   navivault.ts which market of a NAVI vault pays a withdrawal, and the withdrawal's calls when that is not the vault's default
  *   navi.ts     the NAVI adapter: every call into NAVI's lending and vault SDKs (vaults, positions, rewards).
- *     [S7]    24-596   NAVI: the NAVI lending + vault SDKs: vault list (60 s), positions (15 s, capped), rewards; then the adapter lending.ts calls
+ *     [S7]    27-712   NAVI: the NAVI lending + vault SDKs: vault list (60 s), positions (15 s, capped), rewards; then the adapter lending.ts calls
  *   lending.ts  lending across protocols: rate, position, lend / withdraw, rewards + claim, coin list, rates-all, coinOf().
- *     [S8]    30-83    RATES, POSITIONS, PLAIN LEND / WITHDRAW: rate(), position(), depositCoin() (into Suilend / NAVI / a vault), build() (GET /build): each picks the protocol adapter
- *     [S9]    84-176   COIN LIST, ALL POSITIONS, REWARDS: /known-coins, /positions-all, /rewards and the claim transaction (build … claim)
- *     [S10]   177-255   RATES-ALL, COLLATERAL, COIN LOOKUP: /rates-all (every coin on every market), /collateral, coinOf() (symbol -> type + decimals)
+ *     [S8]    30-86    RATES, POSITIONS, PLAIN LEND / WITHDRAW: rate(), position(), depositCoin() (into Suilend / NAVI / a vault), build() (GET /build): each picks the protocol adapter
+ *     [S9]    87-179   COIN LIST, ALL POSITIONS, REWARDS: /known-coins, /positions-all, /rewards and the claim transaction (build … claim)
+ *     [S10]   180-258   RATES-ALL, COLLATERAL, COIN LOOKUP: /rates-all (every coin on every market), /collateral, coinOf() (symbol -> type + decimals)
  *   routers.ts  swaps: Aftermath router, then Cetus; route checks; checkAppended(); the plain swap card's check + backup.
- *     [S11]    23-214   SWAP ROUTERS: Aftermath router, then Cetus (routed / routeQuote / routeTrade), the route block list, the allowlist check of a route
- *     [S12]   215-309   CALL RULES FOR APPENDED STEPS: checkAppended(): what a router or the perps API added must fit the plan; tamper() (tests only)
- *     [S13]   310-348   PLAIN SWAP CARD: the plain swap card's check + backup (POST /swapcheck, /swapalt)
+ *     [S11]    23-259   SWAP ROUTERS: Aftermath router, then Cetus (routed / routeQuote / routeTrade), the route block list, the allowlist check of a route
+ *     [S12]   260-354   CALL RULES FOR APPENDED STEPS: checkAppended(): what a router or the perps API added must fit the plan; tamper() (tests only)
+ *     [S13]   355-393   PLAIN SWAP CARD: the plain swap card's check + backup (POST /swapcheck, /swapalt)
  *   merge.ts    joins two Sui transaction kinds into one, so the user signs once.
  *   perps.ts    Aftermath perpetuals: account, orders, reads, and perpGuard() (every perps transaction checked against the chain).
  *     [S14]    22-431   PERPS ACCOUNT + GUARD: Aftermath perpetuals API, the perps check against the chain (perpGuard), open / deposit / withdraw (GET /perp)
@@ -118,12 +119,12 @@
  *     [S16]   513-772   PERPS PRO ORDERS: limit, stop, scale, TWAP, cancel, close, take-profit / stop-loss — all GET /perp-* and joined into one transaction
  *     [S17]   773-898   PERPS READS: stop / TWAP order list (POST /perp-pro-orders), positions (/perp-positions), add margin (/perp-margin), history
  *   compose.ts  multi-step transactions approved once: swap-then-lend, withdraw-then-swap, /compose chains, dust, multi-send.
- *     [S18]    21-391   MULTI-STEP BUILDS: swap-then-lend (/swaplend), withdraw-then-swap or move (/withdrawswap), any chain of steps (POST /compose)
- *     [S19]   392-505   DUST SWEEP: POST /dust: every coin worth under $0.01 swapped into one coin, one transaction
- *     [S20]   506-553   MULTI-SEND: POST /sendmany: several coins to several addresses, from the wallet or withdrawn from lending
+ *     [S18]    21-394   MULTI-STEP BUILDS: swap-then-lend (/swaplend), withdraw-then-swap or move (/withdrawswap), any chain of steps (POST /compose)
+ *     [S19]   395-508   DUST SWEEP: POST /dust: every coin worth under $0.01 swapped into one coin, one transaction
+ *     [S20]   509-556   MULTI-SEND: POST /sendmany: several coins to several addresses, from the wallet or withdrawn from lending
  *   builder.ts  the entry: HTTP service, CLI, handle()
- *     [S21]   153-268   RETRY + COMMAND DISPATCHER: staleRetry() for stale Suilend prices; handle(cmd, args): maps every command / GET path to its function
- *     [S22]   269-490   PROCESS ENTRY: `serve` = the HTTP service on localhost:8799 (POST routes, then GET -> handle); anything else = one CLI command
+ *     [S21]   156-271   RETRY + COMMAND DISPATCHER: staleRetry() for stale Suilend prices; handle(cmd, args): maps every command / GET path to its function
+ *     [S22]   272-495   PROCESS ENTRY: `serve` = the HTTP service on localhost:8799 (POST routes, then GET -> handle); anything else = one CLI command
  */
 import { Transaction } from '@mysten/sui/transactions';
 import { normalizeSuiAddress } from '@mysten/sui/utils';
@@ -145,7 +146,9 @@ import { buildCompose, buildDust, buildSendMany, buildSwapLend, buildWithdrawSwa
 
 const STARTED = Date.now();
 
-const out = (o: any) => { process.stdout.write(JSON.stringify(o) + '\n'); };
+// The command line's one answer, written out before the process ends: process.exit() right after a write to a pipe drops whatever is past
+// the pipe's 64 KB (2026-12-10: the 7-step "withdraw all from everywhere" answer, ~70 KB, reached tests cut at 65,536 bytes).
+const out = (o: any) => new Promise<void>((done) => { process.stdout.write(JSON.stringify(o) + '\n', () => done()); });
 
 const txFacts = (digest: string) => txFactsOf(grpc, digest);
 
@@ -484,6 +487,8 @@ if (cmd === 'serve') {
   startStatsLog('kivy-lend');
 } else {
   const pick = (args.find((x) => x.startsWith('--acct=')) ?? '').slice(7);   // the perps account, as GET &acct= (BLD-V1)
-  try { out(await withPick(pick, () => handle(cmd, args.filter((x) => !x.startsWith('--acct='))))); } catch (e: any) { out(refusal(e, 400)); }   // typed fields too, as over HTTP
+  let o: any;
+  try { o = await withPick(pick, () => handle(cmd, args.filter((x) => !x.startsWith('--acct=')))); } catch (e: any) { o = refusal(e, 400); }   // typed fields too, as over HTTP
+  try { await out(o); } catch (e: any) { await out(refusal(e, 400)); }   // (an answer JSON can't hold: refused, as before)
   process.exit(0);
 }

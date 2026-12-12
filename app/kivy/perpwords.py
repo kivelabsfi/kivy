@@ -70,7 +70,10 @@ def perps_wording(t):
 
 
 # ── what a trade part carries besides the order ──
-_EXTRA_RE = re.compile(r'(?:\s*(?:,|\band\b|\bwith\b|\bthen\b|\+|&))*\s*(?:(?:and\s+)?(?:then\s+)?(?:set\s+|add\s+|put\s+)?(?:a\s+|an\s+|my\s+|the\s+)?'
+# It starts where its run of joining words and signs starts (2026-12-04): a start inside the run (after a space, ",", "+", "&", or after
+# "and" / "with" / "then" said as a word) finds nothing the run's start did not, and ", and, and, …" was re-read from each of them
+# (~0.75 s per call at 2,000 characters). The search finds the same place.
+_EXTRA_RE = re.compile(r'(?<![\s,+&])(?:(?<!\band)(?<!\bwith)(?<!\bthen)|(?=\w))(?:\s*(?:,|\band\b|\bwith\b|\bthen\b|\+|&))*\s*(?:(?:and\s+)?(?:then\s+)?(?:set\s+|add\s+|put\s+)?(?:a\s+|an\s+|my\s+|the\s+)?'
                        r'(?:stop[\s-]*loss|take[\s-]*profit|\bsl\b|\btp\b|trailing\s+stop|stop\b)|close\s+(?:it|that|them|the\s+\w+|out)?\s*(?:at|@|when|if|once)\b).*$', re.I)
 _NUM = r'\$?\s*(\d[\d,]*(?:\.\d+)?)(?:\s*(?:dollars?|usd))?'
 
@@ -232,6 +235,22 @@ def order_extras(extras, sym, side, mark=None):
     return '', extras_say(extras, sym, side, mark)[0]
 
 
+def _far_other(extras, side, sym, ref, first):
+    """The other half of a stop-loss + take-profit when the first was left off for being far from the price: it is left off too
+    (the two go on together) and said, never dropped (gate 2026-12-04: "long sol $5 2x, tp 250 sl 150" with SOL at 69 named the
+    stop-loss and lost the take-profit). Far itself -> the "at exactly" wording, which the open-position reader places as typed."""
+    try:
+        sl, tp = tpsl_numbers(extras, side, ref or None)
+    except Exception:
+        return ''
+    what, v = ('take-profit', tp) if first == 'stop-loss' else ('stop-loss', sl)
+    if not v or not ref:
+        return ''
+    far = abs(v - ref) / ref > 0.5 if what == 'stop-loss' else not (1 / 3.0 <= v / ref <= 3)
+    return (' The %s at %s is left off too, so the two go on together%s: once it has filled, say "%s at %s%s on my %s %s".'
+            % (what, _g(v), ' (it is far from the price as well)' if far else '', what.replace('-', ' '), 'exactly ' if far else '', _g(v), sym, side))
+
+
 def attach_tpsl(w, extras):
     """Put the typed stop-loss / take-profit on the order card (perpconfirm): the page places it in the order's own transaction.
     Returns the sentence for the reply. A price on the wrong side of the price now, or past liquidation, is left off and said."""
@@ -242,7 +261,7 @@ def attach_tpsl(w, extras):
     if far:                                          # "stop loss 10" on ETH at 1,816: a price, or 10%? never placed as typed (RDR-V15)
         return (' I left the %s off this order: %s is far from %s\'s price now (%s). If you meant %s%%, say "%s %s%% on my %s %s" once it has filled; '
                 'for that exact price, say "%s at exactly %s on my %s %s".' % (far[0], _g(far[1]), sym, _g(ref), _g(far[1]), far[0].replace('-', ' '), _g(far[1]), sym, side,
-                                                                              far[0].replace('-', ' '), _g(far[1]), sym, side))
+                                                                              far[0].replace('-', ' '), _g(far[1]), sym, side)) + _far_other(extras, side, sym, ref, far[0])
     sl, tp = tpsl_numbers(extras, side, ref or None)
     if not (sl or tp) or not ref:
         return extras_say(extras, sym, side, ref or None)[0]
@@ -502,14 +521,21 @@ _NOT_KIVY = re.compile(r'(?i)\b(?:from|out\s+of|off)\s+(?:my\s+|the\s+)?(scallop
                        r'binance|coinbase|kucoin|bybit|okx|kraken|bitkub|gate(?:\.io)?|mexc|bitget|hyperliquid|steamm|volo)\b')
 
 
-def unknown_source(text, names=()):
-    """The place a withdrawal names that Kivy has no way into, as a sentence; None = none named, or it is a connected wallet's name (OKX Wallet)
-    — but "my okx exchange account" is the exchange even with OKX Wallet connected (review 3, 2026-11-28)."""
+def unreachable_source(text, names=()):
+    """The place a request takes money from that Kivy has no way into ("from scallop", "out of my binance"), as typed; None = none named, or
+    it is a connected wallet's name (OKX Wallet) — but "my okx exchange account" is the exchange even with OKX Wallet connected (review 3,
+    2026-11-28). kivy/lentsend.py asks it for a send too (2026-11-29)."""
     m = _NOT_KIVY.search(text or '')
     if m and m.group(1).lower() in {str(n).lower() for n in names} and not re.match(r'(?i)\s+(?:exchanges?|cex)\b', text[m.end():]):
         return None
+    return m.group(1) if m else None
+
+
+def unknown_source(text, names=()):
+    """The place a withdrawal names that Kivy has no way into, as a sentence; None = none named (unreachable_source)."""
+    p = unreachable_source(text, names)
     return ('Kivy can\'t withdraw from %s — it reaches your wallet, Suilend, NAVI and your Aftermath perps account. Withdraw it there first, '
-            'then say e.g. "lend 5 USDC on NAVI".' % m.group(1).title()) if m else None
+            'then say e.g. "lend 5 USDC on NAVI".' % p.title()) if p else None
 
 
 def unknown_from_text(word):

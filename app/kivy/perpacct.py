@@ -17,7 +17,8 @@ wallet can trade. When one usable account has no open orders and no stop / TWAP 
 Nothing is stored: no table, no file, no browser storage. The builder checks the named account again at build time.
 """
 # How it runs: imported by kivy/perps.py (perp_account raises Choose), kivy/upstream.py (acct on builder calls) and site/server.py
-# (begin, scope around code_answer / ai_reply, spec on /api/tx/compose). Leaf module: stdlib only. State: one thread-local per
+# (begin, scope around code_answer / ai_reply, spec on /api/tx/compose). Leaf module: stdlib only (the one call into kivy/safeguard.py, after
+# code_answer, imports it when first made: _safeguard). State: one thread-local per
 # request (the Handler runs one request per thread at a time; begin() resets it at the start of each). Tests:
 # tests/test_perpaccount_20261117.py, tests/test_perpsacct_20261126.py.
 import difflib
@@ -59,7 +60,8 @@ MONEY_CARDS = {'perpdep', 'perpwd', 'perpconfirm', 'perpclose', 'perptpsl'}   # 
 # earlier pick is never used for it, its words never reach the amount readers ("from account 2000 withdraw 5 usdc …" withdrew 2,000),
 # and the last check asks with it first. Someone else's ("his / bob's / bob.sui account #12") or a wallet / bank account never counts,
 # unless the money is taken from it ("withdraw 5 usdc from bob's perps account #12": named, so the answer is that it isn't this wallet's).
-_PW = r"(?:aftermath(?:\s+perps?)?|perps?|perpetuals?|futures)"
+_PW = r"(?:aftermath(?:\s+perps?)?|perps?|perpetuals?|futures|margin)"   # ("margin account #2000", "margin #2000": the perps account's money said as
+                                                                  # margin is read like "from perps", the account named too — B1, 2026-11-30)
 _AW = r"(?:accounts?|accts?|acc)"
 _NO = r"(?P<no>\s*#\s*|\s*(?:no|num|number|nr|id)\.?\s*[#:]?\s*|\s*:\s*#?\s*|\s+)"
 _ID = r"(?P<id>\d{1,3}(?:,\d{3})+|\d{1,20})(?![\d.,]*\d)(?!\s*(?:%|x\b|k\b|usdc|usd|dollars?|bucks|sui|deep|wal|btc|eth|sol)\b)"
@@ -764,7 +766,7 @@ def chat_scope(kind):
     def wrap(fn):
         @functools.wraps(fn)
         def inner(msg, history, *a, **k):
-            depth = getattr(_REQ, 'depth', 0)
+            depth, typed = getattr(_REQ, 'depth', 0), msg
             if depth == 0:
                 _REQ.used, _REQ.quiet = '', False
                 if kind == 'code':
@@ -786,11 +788,23 @@ def chat_scope(kind):
                     _tidied(r[1] if len(r) > 1 else '')
                     if not (len(r) > 3 and r[3] is True):   # a fixed answer (a pasted secret, a scam) is never touched
                         r = (check(stamp(r[0])),) + tuple(r[1:])
+                        r = (_safeguard(typed, r, a[0] if a else k.get('address'), history),) + tuple(r[1:])   # card vs words (kivy/safeguard.py)
                 elif kind in ('ai', 'route'):
                     r = check(stamp(r))
             return r
         return inner
     return wrap
+
+
+def _safeguard(typed, r, address, history):
+    """code_answer's answer after the safety guard (kivy/safeguard.py, 2026-12-02): the card the chat order built, compared with the words —
+    the answer, a plain question in its place, or the answer plus one line. Imported when first called, so this module stays a leaf when it
+    loads; any error there: the answer unchanged."""
+    try:
+        from . import safeguard
+        return safeguard.look(typed, r[1] if len(r) > 1 else typed, r[0], address, history)
+    except Exception:
+        return r[0]
 
 
 def _tidied(msg):

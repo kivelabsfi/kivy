@@ -16,8 +16,8 @@
 # How it runs: imported by site/server.py (widget_reply, where an order no reader could build is answered) and kivy/wordings.py
 # (deposit then trade). Pure text plus the live market list (af_markets, cached an hour). The other reader modules are imported
 # at the END (they import each other in a cycle; see the note there).
-import difflib
 import re
+from .closest import close_matches
 
 # a size or a leverage typed: the sentence is an order ("0x" is the start of an address, never a leverage: "a short 0x hex")
 SIZED_RE = re.compile(r'\$\s*\d|\d\s*(?:\$|usd\b|usdc\b)|(?<![\w.])(?!0x)\d+(?:\.\d+)?\s*x\b', re.I)
@@ -50,7 +50,7 @@ def near(word):
     except Exception:
         return None
     names = {n: s for n, s in MARKET_NAMES.items() if s in live and n not in AMBIGUOUS and n not in CURRENCY_ONLY}
-    hit = difflib.get_close_matches(w, list(names) + [s.lower() for s in live], n=1, cutoff=0.8)
+    hit = close_matches(w, list(names) + [s.lower() for s in live], n=1, cutoff=0.8)
     return (names.get(hit[0]) or hit[0].upper()) if hit else None
 
 

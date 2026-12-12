@@ -8,6 +8,7 @@ import functools
 import re
 import threading
 from . import perpwords as PERPWORDS
+from .runstart import after_hex
 
 _HELD = threading.local()                             # .keep: the names a keep_names step holds back, mark -> name as typed
 
@@ -19,7 +20,14 @@ TICKER_WORD_RE = re.compile(r'[A-Za-z&][A-Za-z0-9&]{1,9}')                  # a 
 MKT_SPACE_RE = re.compile(r'\b([A-Za-z]{2,4})\s+(\d{2,4})\b')                 # "US 500", "JP 225": a market name with a space
 SWAP_VERB_RE = re.compile(r'^\s*(?:swap|convert|trade|exchange)\b', re.I)
 ADDR_NAME_RE = re.compile(r'0x[0-9a-f]+|\b[a-z0-9]{20,}\b|@[\w.-]+|\b[\w-]+\.sui\b')   # addresses and names (not language; lower-cased text)
-NAME_SPAN_RE = re.compile(r'0x[0-9a-f]+|@[\w.-]+|[\w-]+(?:\.[\w-]+)*\.sui\b', re.I)   # a recipient as typed: an address, @name, name.sui, sub.name.sui
+NAME_SPAN = r'0x[0-9a-f]+|@[\w.-]+|[\w-]+(?:\.[\w-]+)*\.sui\b'   # a recipient as typed: an address, @name, name.sui, sub.name.sui (other patterns embed it)
+# The same matches, each name.sui tried only where its run of name characters starts (2026-12-04): a start inside "bob1111…" or after
+# its "." finds nothing the run's start did not, and 2,000 glued characters were re-walked from every one of them (~50 ms per call, ~50
+# calls a message). The one place a match can end inside such a run is right after an 0x address ("0xab-bob.sui": "0xab", "-bob.sui"),
+# so a name may start there too: the address's last digit (or the dot after it), 1 to 64 digits after "0x" (or 65 digits and more).
+_NAME_AT = (r'(?:(?<![\w-])(?<![\w-]\.)|(?![0-9a-f])(?<=[0-9a-f])(?:%s)|(?<=[0-9a-f]\.)(?:%s))' % (after_hex(), after_hex(r'\.')))
+# [\w-]++: a run never gives back a character (a "." must come next, and the run holds none): the same match, half the work.
+NAME_SPAN_RE = re.compile(r'0x[0-9a-f]+|@[\w.-]+|' + _NAME_AT + r'[\w-]++(?:\.[\w-]++)*\.sui\b', re.I)
 
 
 def name_spans(text):
@@ -67,8 +75,10 @@ def held(mark):
 LABEL_BAD_RE = re.compile(r'[^A-Za-z0-9 _.,:@$%/+()→≈…\-]')                 # characters a stored activity label may not keep
 SUILEND_MKT_RE = re.compile(r'\bsuilend\b|\bember\b|\bmatrixdock\b')
 PLAIN_NUM_RE = re.compile(r'(?<![\w.])(\d+(?:\.\d+)?)(?![\w.%])')            # a bare number, not part of a word, decimal or percent
-TRADE_LEV_RE = re.compile(r'(\d+(?:\.\d+)?)\s*x\b')                          # parse_trade: leverage, size and limit price
-TRADE_SIZE_RE = re.compile(r'(?:\$\s*(\d+(?:\.\d+)?)(?![\d.]|\s*x)|(\d+(?:\.\d+)?)\s*(?:\$|usdc?\b|dollars?\b)|\bfor\s+(\d+(?:\.\d+)?)\b(?![\d.]|\s*x))')   # a number is never cut short ("$10 x3" was $1, RDR-V7)   # "5 usdc" too (2026-10-24)
+# (?<!\d) (and in the size's second form): a number is tried from its first digit only — a later start finds the same, and a 2,000-digit run was re-walked
+# from every digit (~0.1 s a search, 2026-12-04); the match is the same
+TRADE_LEV_RE = re.compile(r'(?<!\d)(\d+(?:\.\d+)?)\s*x\b')                    # parse_trade: leverage, size and limit price
+TRADE_SIZE_RE = re.compile(r'(?:\$\s*(\d+(?:\.\d+)?)(?![\d.]|\s*x)|(?<!\d)(\d+(?:\.\d+)?)\s*(?:\$|usdc?\b|dollars?\b)|\bfor\s+(\d+(?:\.\d+)?)\b(?![\d.]|\s*x))')   # a number is never cut short ("$10 x3" was $1, RDR-V7)   # "5 usdc" too (2026-10-24)
 TRADE_PX_RE = re.compile(r'(?:\blimit\s+(?:at\s+)?|\bat\s+(?:a\s+price\s+of\s+)?|@\s*|\bwhen\s+it\s+(?:hits|reaches)\s+)\$?\s*(\d+(?:\.\d+)?)(?!\s*(?:x|\$|usd|dollars?)\b)')
 LEND_ASK_RE = re.compile(r'\b(?:differen\w*|safe\w*|risk\w*|why|vs|versus|which\s+is\s+better|collateral|liquidat\w*|bad\s+debt)\b', re.I)   # not 'explain': "explain APR vs APY" is a lesson
 MARKETS_RE = re.compile(r"^\s*(?:i\s+want\s+to\s+|let'?s\s+|can\s+i\s+)?(?:lend|lending|earn|yield|deposit|supply)(?:\s+(?:my\s+)?usdc)?\s*[?.!]*\s*$|\blending\s+(markets?|rates?|options?|yields?)\b|\bwhere\s+(can|should|do)\s+i\s+lend\b|\bcompare\s+(lending|yields?|rates?)\b|\bbest\s+(lending\s+)?(yield|rate|apy|apr)\b", re.I)

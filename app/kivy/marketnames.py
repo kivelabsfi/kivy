@@ -6,8 +6,8 @@ and tests that use them through server.py (S.name, kivy.seam) are unchanged."""
 # market_switch is called by widget_reply and intent_ask (server.py).
 # Imports: stdlib, settings, the earlier kivy modules and the leaf modules (config, patterns, intentwords) at the top;
 # the other reader modules at the END (they call each other in a cycle — see the note there).
-import difflib
 import re
+from .closest import close_matches
 from .config import K, disp
 from .intentwords import COIN_NAMES, INTENT_FORMS, QUESTION_RE
 
@@ -52,6 +52,13 @@ MARKET_NAMES = {
     'cypherpunk': 'CYPH', 'cypherpunk technologies': 'CYPH', 'data network': 'DATA', 'roundhill memory etf': 'DRAM', 'memory etf': 'DRAM', 'fluid': 'FLUID',
     'toncoin': 'GRAM', 'ton coin': 'GRAM', 'open network': 'GRAM', 'kinetiq': 'KNTQ', 'lighter': 'LIT', 'orbio': 'ORBIO', 'pearl': 'PRL',
     'shuffle': 'SHFL', 'direxion semiconductor bull': 'SOXL', 'spacex': 'SPCX', 'space x': 'SPCX', 'cerebras systems': 'CBRS', 's and p': 'US500',
+    # listed since (2026-12-02), from Aftermath's own description of each: FLNC = Fluence Energy shares, SOXS = Direxion's semiconductor bear 3X ETF
+    'fluence': 'FLNC', 'fluence energy': 'FLNC', 'direxion semiconductor bear': 'SOXS',
+    # listed since (first seen 2026-12-03), from Aftermath's own description: EUR = the EUR/USD spot rate, US dollars per 1 euro (it rises when the euro
+    # strengthens, so a long on EUR gains when the euro rises: no "which way" question, unlike the yen and the won, which trade as USD/JPY, USD/KRW)
+    'euro': 'EUR', 'eur usd': 'EUR',
+    # listed since (first seen 2026-12-04; Aftermath gives no description, base asset STRKUSD): STRK = Starknet's token
+    'starknet': 'STRK', 'stark net': 'STRK',
 }
 ANY_WORD = ('bitcoin', 'xbtc', 'ethereum', 'solana', 'gold', 'xau', 'silver', 'oil', 'sp500', 's&p', 'nasdaq', 'ndx', 'apple', 'tesla', 'nvidia', 'google')
 CHART_ALIASES = {n.replace(' ', '').upper(): MARKET_NAMES[n] for n in ANY_WORD}   # chart_symbol reads these on any word (were perps.CHART_ALIASES)
@@ -87,7 +94,7 @@ MARKET_DESC = {'KR200': 'Korea 200 index (KOSPI 200)', 'JP225': 'Japan 225 index
                'IOVA': 'Iovance Biotherapeutics', 'KNTQ': 'Kinetiq token', 'LINK': 'Chainlink', 'LIT': 'Lighter token', 'MON': 'Monad', 'NET': 'Cloudflare',
                'NBIS': 'Nebius', 'NINTENDO': 'Nintendo', 'ORBIO': 'Orbio token', 'PLTR': 'Palantir', 'PRL': 'Pearl', 'QNT': 'Quant', 'SHFL': 'Shuffle token', 'SOFI': 'SoFi',
                'SOXL': 'Semiconductor Bull 3X ETF', 'SPCX': 'SpaceX', 'TSM': 'TSMC', 'USDJPY': 'US dollar / Japanese yen', 'WLD': 'World (Worldcoin)',
-               'XLM': 'Stellar'}
+               'XLM': 'Stellar', 'FLNC': 'Fluence Energy', 'SOXS': 'Semiconductor Bear 3X ETF', 'EUR': 'Euro / US dollar', 'STRK': 'Starknet token'}
 
 
 def market_words(sym):
@@ -156,7 +163,7 @@ def market_find(text, strict=False):
     if key.upper() in [a.upper() for a in (K().get('assets') or []) if a.upper() != 'USDC']:
         return ('one', key.upper())                  # a spot-only coin (DEEP, WAL)
     names = list(MARKET_NAMES) + [m.lower() for m in af_markets()]
-    hit = difflib.get_close_matches(key, names, n=1, cutoff=0.8)
+    hit = close_matches(key, names, n=1, cutoff=0.8)
     if hit:
         return ('one', MARKET_NAMES.get(hit[0]) or hit[0].upper())
     return None

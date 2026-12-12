@@ -13,6 +13,7 @@ from .config import disp
 from .intentwords import IF_Q_RE, QUESTION_RE
 from .patterns import CLAIM_SCOPES, SUILEND_MKT_RE, TICKER_WORD_RE
 from .policy import type_key
+from .tails import ends_at
 from .upstream import lend_cli, lend_post
 
 widget_reply = None        # server.py's (Section 7): set by server.py once it is defined (a module never imports server.py)
@@ -40,6 +41,9 @@ MONEY_RE = r'(?:\$\s*(%s)|(%s)\s*(?:usd|dollars?|bucks)\b)' % (AM.NUM, AM.NUM)  
 MONEY_NOUNS = {'balance', 'balances', 'funds', 'fund', 'money', 'coin', 'coins', 'token', 'tokens', 'wallet', 'holdings', 'stack', 'bag',
                'position', 'positions', 'savings', 'assets', 'crypto', 'rest', 'everything', 'lot'}
 AMT_VERB = r'(?:send|swap|lend|withdraw|deposit|transfer|move|sell|convert|pay|stake|unstake|supply|give|redeem|exchange|put|take|pull|repay|close|trade|use|spend)'
+_AW_VERB_RE = re.compile(r'(?i)\b%s\s+(?:it\s+|them\s+|out\s+|over\s+)?$' % AMT_VERB)   # amount_words: what the text before a word ends with,
+_AW_HELD_RE = re.compile(r'(?i)\b(?:it|them|coins?|tokens?|sui|usdc|usdt|deep|wal)\s+$')   # read with ends_at (only the end of it, 2026-12-04)
+_AW_MY_RE = re.compile(r'(?i)\b(?:my|the|your)\s+$')
 
 
 def amount_pairs(text):
@@ -56,24 +60,25 @@ def amount_words(text):
     "withdraw max", "swap everything") or attached to a coin or money noun ("all my sui", "half of it", "max usdc", "my entire
     balance"). Anything else ("after all", "max speed", "half past three") is not."""
     t = str(text or '')
-    out = []
+    out, known = [], {}
+    coin = lambda x: known[x] if x in known else known.setdefault(x, bool(ckey(x) or lend_token(x)))   # each word looked up once a call
     for m in re.finditer(r'(?i)\b(all|max|half|everything|entire|whole)\b', t):
-        w, before, after = m.group(1).lower(), t[:m.start()], t[m.end():]
-        if re.search(r'(?i)\b%s\s+(?:it\s+|them\s+|out\s+|over\s+)?$' % AMT_VERB, before):
+        w, after = m.group(1).lower(), t[m.end():]
+        if ends_at(_AW_VERB_RE, t, m.start()):        # the end of the text before the word, not all of it: one full scan per word
             if not re.match(r'(?i)\s+(?:of\s+)?(?:(?:the|my|your|our|this|that)\s+)?([a-z]{2,12})\b', after) or \
-                    (lambda x: ckey(x) or lend_token(x) or x.lower() in MONEY_NOUNS | {'it', 'them', 'to', 'into', 'for', 'from', 'on', 'in', 'out', 'back', 'of', 'my', 'the', 'please', 'pls', 'now'})(
+                    (lambda x: coin(x) or x.lower() in MONEY_NOUNS | {'it', 'them', 'to', 'into', 'for', 'from', 'on', 'in', 'out', 'back', 'of', 'my', 'the', 'please', 'pls', 'now'})(
                         re.match(r'(?i)\s+(?:of\s+)?(?:(?:the|my|your|our|this|that)\s+)?([a-z]{2,12})\b', after).group(1)):
-                out.append(w)
+                out.append(w)                         # (a 2,000-character "max max … max 10" took ~56 s of CPU, 2026-12-04)
             continue
         a = re.match(r'(?i)\s+(?:of\s+)?(?:(?:the|my|your|our|this|that)\s+)?([a-z]{2,12})\b(.{0,12})', after)
-        if a and (ckey(a.group(1)) or lend_token(a.group(1)) or a.group(1).lower() in MONEY_NOUNS):
+        if a and (coin(a.group(1)) or a.group(1).lower() in MONEY_NOUNS):
             out.append(w)
         elif a and a.group(1).lower() in ('it', 'them') and re.match(r'(?i)\s*(?:$|[.,!?;]|to\b|into\b|for\b|from\b|on\b|in\b|out\b|back\b|please\b)', a.group(2)):
             out.append(w)                                # "send all of it", "swap them all" stays below
-        elif re.search(r'(?i)\b(?:it|them|coins?|tokens?|%s)\s+$' % '|'.join(['sui', 'usdc', 'usdt', 'deep', 'wal']), before) and \
+        elif ends_at(_AW_HELD_RE, t, m.start()) and \
                 re.match(r'\s*(?:$|[.,!?;]|to\b|into\b|for\b|from\b|on\b|in\b|out\b|back\b|please\b)', after, re.I):
             out.append(w)                                # "send it all to …", "my sui, all"
-        elif re.search(r'(?i)\b(?:my|the|your)\s+$', before) and w in ('entire', 'whole') and a and (ckey(a.group(1)) or lend_token(a.group(1)) or a.group(1).lower() in MONEY_NOUNS):
+        elif ends_at(_AW_MY_RE, t, m.start()) and w in ('entire', 'whole') and a and (coin(a.group(1)) or a.group(1).lower() in MONEY_NOUNS):
             out.append(w)
     return out
 # "swap everything / all my coins / my leftover coins / half of everything to X": one swap per coin into X (review P-28)

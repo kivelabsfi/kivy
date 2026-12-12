@@ -49,8 +49,10 @@ export const ruleError = (msg: string, why: string, extra: Record<string, any> =
 // market key, ops = the operations known paused there, op = the one refused, seen = 'test run' when only `op` is sure — navi.ts
 // pausedError, core.ts halted), a protocol updating its contracts (upgrade = the protocol, stage 'updating' — core.ts simulate(), from
 // protocolHalt below; 'checking' or seen 'start' — the Suilend SDK refused at start, before any test run: suilend.ts sdkUpgrade),
-// NAVI's withdrawal limit reached (limit = the market key, op) or a wallet NAVI restricted (restricted = the key, op)
-export const TYPED = ['paused', 'ops', 'op', 'seen', 'upgrade', 'stage', 'limit', 'restricted'];
+// NAVI's withdrawal limit reached (limit = the market key, op) or a wallet NAVI restricted (restricted = the key, op), a NAVI vault that
+// can't pay the withdrawal without its fee (vault_short = the market key, op 'withdraw' — navivault.ts shortError, 2026-12-08; the
+// sentence is the builder's own, and tests/paused_truth.py checks the field against the chain)
+export const TYPED = ['paused', 'ops', 'op', 'seen', 'upgrade', 'stage', 'limit', 'restricted', 'vault_short'];
 // A typed failure keeps its fields to the server, which words it: a catch that rewords failures (a Suilend "price isn't fresh") must
 // pass it on as it is — a Suilend withdrawal's version abort fails first in lending_market::refresh_reserve_price_pro_compatible,
 // a name with "price" in it, and was told "price isn't fresh" after two 20 s retries (2026-11-27)

@@ -1,4 +1,4 @@
-"""Prices, coins, balances, the guard, chain reads: Bluefin + Aftermath, Sui GraphQL, gRPC (Section 13).
+"""Prices, coins, balances, the guard, chain reads: Aftermath + DeepBook, Sui GraphQL, gRPC (Section 13).
 
 Moved verbatim out of site/server.py (server split 2, 2026-11-14); server.py imports every name back, so callers
 and tests that use them through server.py (S.name, kivy.seam) are unchanged."""
@@ -26,34 +26,25 @@ from .upstream import _DIRTY
 from .upstream import lend_cli
 
 
-# ── Section 13: prices, coins, balances, the guard, chain reads — Bluefin tickers, Aftermath price-info (backup prices,
+# ── Section 13: prices, coins, balances, the guard, chain reads — Aftermath price-info, Aftermath perps + DeepBook (24h change, backup prices,
 #    coin types), Sui GraphQL (knowledge 'graphql' URL) with gRPC via builder.ts as backup; used by cards,
 #    plans, the AI tools and GET /api/balances ──
 _PX = {'t': 0.0, 'p': {}}
 
 
 def prices():
-    """USD marks from Bluefin's public tickers, Aftermath's price API for any coin Bluefin misses (read-only, cached a minute)."""
+    """USD marks from Aftermath's price API by coin type; a coin it misses from the market list (Aftermath perps, DeepBook).
+    Read-only, cached a minute. Bluefin's tickers came first until its perps exchange closed (2026-12-04 21:00 UTC: the
+    list now comes back empty, and the 24h changes it gave stayed frozen on the page)."""
     if time.time() - _PX['t'] < 60 and _PX['p']:
         return _PX['p']
     p = {'USDC': 1.0}
     ASSETS = K()['assets']
-    try:
-        req = urllib.request.Request('https://api.sui-prod.bluefin.io/v1/exchange/tickers',
-                                     headers={'User-Agent': 'curl/8.5.0'})
-        for t in json.load(urllib.request.urlopen(req, timeout=10)):
-            a = str(t.get('symbol', '')).split('-')[0]
-            if a in ASSETS:
-                p[a] = int(t['markPriceE9']) / 1e9
-                try:                                     # 24h move, % (E9 fraction): the wallet panel's change pill
-                    _PX.setdefault('c', {})[a] = int(t['priceChangePercent24hrE9']) / 1e7
-                except Exception:
-                    pass
-    except Exception:
-        pass
+    p.update(backup_prices([a for a in ASSETS if a != 'USDC']))
     miss = [a for a in ASSETS if a not in p]
-    if miss:                                             # Bluefin down or missing a coin: Aftermath's price API as the backup
-        p.update(backup_prices(miss))
+    if miss:                                             # Aftermath down or missing a coin: the market list's live marks
+        mk = markets()
+        p.update({a: mk[a][0] for a in miss if a in mk and mk[a][0]})
     now = time.time()
     for a in p:
         _PX.setdefault('seen', {})[a] = now              # when each price last came from a live source
@@ -65,11 +56,53 @@ def prices():
     return p
 
 
-# Called by prices() for coins Bluefin has no ticker for. Tatum's price API did this until 2026-11-27 (the owner, decision 6:
+_MK = {'t': 0.0, 'v': {}}
+
+
+def markets():
+    """{SYM: (usd, 24h change %, when)} for Kivy's coins: Aftermath's perps markets (the warm list, SUI BTC ETH SOL), then
+    DeepBook's <COIN>_USDC spot pools for the rest (DEEP, WAL). Cached a minute; an entry over 10 minutes old is dropped,
+    so the page shows no change pill rather than a frozen one (2026-12-08, after Bluefin closed). {} when both are down."""
+    now = time.time()
+    if now - _MK['t'] >= 60:
+        _MK['t'] = now
+        v = dict(_MK['v'])
+        want = [a for a in K()['assets'] if a != 'USDC']
+        try:
+            from .perps import _MKSTATS                  # the warm list only: never wait on Aftermath here
+            if _MKSTATS.get('v') and now - _MKSTATS.get('t', 0) < 600:
+                for r in _MKSTATS['v']:
+                    if r.get('symbol') in want and r.get('price'):
+                        v[r['symbol']] = (float(r['price']), float(r.get('change') or 0), _MKSTATS['t'])
+        except Exception:
+            pass
+        rest = [a for a in want if not (a in v and now - v[a][2] < 120)]
+        if rest:
+            try:
+                from .txreads import DEEPBOOK, deepbook_pool
+                req = urllib.request.Request(DEEPBOOK + 'summary', headers={'User-Agent': 'kivy'})
+                rows = {r.get('trading_pairs'): r for r in json.load(urllib.request.urlopen(req, timeout=8)) if isinstance(r, dict)}
+                for a in rest:
+                    r = rows.get(deepbook_pool(a) or '')
+                    px = float((r or {}).get('last_price') or 0)
+                    if r and math.isfinite(px) and px > 0:
+                        v[a] = (px, round(float(r.get('price_change_percent_24h') or 0), 2), now)
+            except Exception:
+                pass
+        _MK['v'] = v
+    return {a: x for a, x in _MK['v'].items() if now - x[2] < 600}
+
+
+def changes():
+    """{SYM: 24h price move, %} for Kivy's coins, live only (markets(); none over 10 minutes old)."""
+    return {a: x[1] for a, x in markets().items()}
+
+
+# Called by prices() for every coin (Bluefin's tickers came first until 2026-12-04). Tatum's price API did this until 2026-11-27 (the owner, decision 6:
 # Tatum removed); its free plan priced only 4 of the 7 coins, Aftermath prices all 7 and coin_px already used it.
 def backup_prices(syms):
     """{SYM: usd} from Aftermath's price API (token_prices), by each coin's MAINNET type: the marks are mainnet's on testnet
-    too, as Bluefin's are. Only a price under a minute old counts as live, as Bluefin's, so prices()' 10-minute rule for
+    too. Only a price under a minute old counts as live, so prices()' 10-minute rule for
     old marks stays exact. {} when Aftermath is down too."""
     by_type = {}
     for a in syms:

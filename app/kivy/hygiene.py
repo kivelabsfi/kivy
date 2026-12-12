@@ -163,6 +163,10 @@ def tidy_wording(msg, history=None):
     t = re.sub(r'https?://\S+|\b[\w-]+(?:\.[\w-]+)*\.(?:xyz|com|io|net|org|app|finance|fi|co|me|link|site|top|club|live|info)\b(?:/\S*)?', 'a link', t, flags=re.I)   # a URL's words are not an order (2026-11-01)
     t = re.sub(r'\bSU[l1]\b', 'SUI', t)
     t = re.sub(r'^\s*asap\b[\s,:!.-]*(?=\w)', '', t, flags=re.I)
+    t = STEPGAPS.it_steps(t) or t                    # "withdraw my navi usdc 0.2, sui it, suilend it": swap it to sui, lend it on suilend — first, so
+                                                      # every rewrite below and every reader reads the same steps (C5, 2026-11-30)
+    t = AM.uncap(t)                                   # "put max 10 usdc on navi": the cap read before the verb rewrites below too, as post() reads it
+                                                      # for every other request (it lost the place and the amount: review 2026-11-30)
     t = PERPWORDS.place_first(t)                      # "from perps, withdraw 5 usdc …": the place back in its step (2026-11-27)
     t = perps_money(t, history)                       # "lend my perps usdc on navi", "get my usdc out of af and into suilend" (2026-11-25)
     t = PERPWORDS.split_places(t, lambda x: chain_market(x)[0] not in (None, 'best', 'there'))   # "split 40 usdc between perps and navi": places, not coins (C10)
@@ -217,9 +221,12 @@ def tidy_wording(msg, history=None):
     um = re.match(r'^unstake\s+(.+?)\s+from\s+(%s)\s*[.!]*$' % G_LEND_MKT, t, re.I)
     if um:                                            # "unstake all my ssui from suilend": withdraw it and swap to SUI
         t = 'withdraw %s from %s, swap it to SUI, keep it in my wallet' % (re.sub(r'^my\s+|^all\s+my\s+', lambda x: 'all ' if 'all' in x.group(0).lower() else '', um.group(1), flags=re.I), um.group(2))
-    t = re.sub(r'(?:[\s,;]+|^)(?:(?:a\s+|just\s+a\s+)?(?:tiny|small|little|quick)\s+(?:practice|test)\s+run|cheers|ta|tia|thanks\s+a\s+lot)\s*[.!]*\s*$', '', t, flags=re.I)   # a word of its own: "open meta" became "open me"
-    t = re.sub(r'[\s,.!]*\b(?:please|pls|plz|thanks|thank you|thx|for me|kindly)\s*[.!]*\s*$', '', t, flags=re.I)
-    t = re.sub(r'(?:[\s,]+|^)asap(?:\s+(?:please|pls))?\s*[.!]*\s*$', '', t, flags=re.I)   # a word of its own, never the name @asap
+    # A run of spaces and commas in front of a word: each pattern starts only where its run starts ((?<![\s,;]) and the like). The
+    # word never starts with a run character, so a start inside the run finds nothing the run's own start does not: the same
+    # matches, but a long ", , , …" was walked again from each of its characters (~0.1-0.2 s per pattern at 2,000 characters, 2026-12-04)
+    t = re.sub(r'(?:(?<![\s,;])[\s,;]+|^)(?:(?:a\s+|just\s+a\s+)?(?:tiny|small|little|quick)\s+(?:practice|test)\s+run|cheers|ta|tia|thanks\s+a\s+lot)\s*[.!]*\s*$', '', t, flags=re.I)   # a word of its own: "open meta" became "open me"
+    t = re.sub(r'(?<![\s,.!])[\s,.!]*\b(?:please|pls|plz|thanks|thank you|thx|for me|kindly)\s*[.!]*\s*$', '', t, flags=re.I)
+    t = re.sub(r'(?:(?<![\s,])[\s,]+|^)asap(?:\s+(?:please|pls))?\s*[.!]*\s*$', '', t, flags=re.I)   # a word of its own, never the name @asap
     am = re.match(r'^(\d[\d.]*)\s*([A-Za-z][A-Za-z0-9]{1,9})\s*(?:->|→|=>)\s*([A-Za-z][A-Za-z0-9]{1,9})(?:\s*(?:->|→|=>)\s*(.+?))?\s*[.!]*$', t)
     if am:                                            # "0.17 sui -> usdsui -> ember savings": swap, then lend (2026-11-01)
         t = 'swap %s %s to %s' % am.group(1, 2, 3) + (' and lend it on %s' % re.sub(r'\s+(?:savings|vault|market)$', '', am.group(4), flags=re.I) if am.group(4) else '')
@@ -228,9 +235,10 @@ def tidy_wording(msg, history=None):
     t = re.sub(r"^(?:i\s+(?:want|wanna|would\s+like)\s+to\s+)?do\s+what\s+[A-Za-z]+\s+did\s*[:,\-—]\s*", '', t, flags=re.I)
     t = re.sub(r'^(?:get|take|bring|pull)\s+((?:\d[\d.,]*|all|half)\s+[A-Za-z]\w*)\s+back\s+from\s+', r'withdraw \1 from ', t, flags=re.I)
     t = re.sub(r',?\s*\bunchanged\b\s*,?', ' ', t, flags=re.I)
-    t = re.sub(r'[\s,;]*(?:and\s+)?\b(?:leave|keep)\s+(?:the\s+|that\s+)?(?:[A-Za-z][A-Za-z0-9]{1,9}\s+)?(?:it\s+)?(?:loose\s+in\s+my\s+wallet|unlent)\b', ', keep it in my wallet', t, flags=re.I)
-    t = re.sub(r'[\s,;]*(?:and\s+)?\b(?:leave|keep)\s+(?:the\s+|that\s+)?(?:[A-Za-z]+\s+){0,2}here\b', ', keep it in my wallet', t, flags=re.I)
-    t = re.sub(r'[\s,;]*with\s+the\s+(?:result|output)\s+stay(?:ing|s)\s+in\s+(?:my|this|the)\s+wallet\b', ', keep it in my wallet', t, flags=re.I)
+    t = re.sub(r'(?<![\s,;])[\s,;]*(?:and\s+)?\b(?:leave|keep)\s+(?:the\s+|that\s+)?(?:[A-Za-z][A-Za-z0-9]{1,9}\s+)?(?:it\s+)?(?:loose\s+in\s+my\s+wallet|unlent)\b', ', keep it in my wallet', t, flags=re.I)
+    t = re.sub(r'(?<![\s,;])[\s,;]*(?:and\s+)?\b(?:leave|keep)\s+(?:the\s+|that\s+)?(?:[A-Za-z]+\s+){0,2}here\b', ', keep it in my wallet', t, flags=re.I)
+    t = re.sub(r'(?<![\s,;])[\s,;]*with\s+the\s+(?:result|output)\s+stay(?:ing|s)\s+in\s+(?:my|this|the)\s+wallet\b', ', keep it in my wallet', t, flags=re.I)
+    # (these three end on a word, so a match never ends inside a run: the next one still starts at its run's start)
     # a later step "… and put it in my wallet": it stays home. "put" / "deposit" / "add" are lend verbs, so it was lent on the best
     # market (2026-11-26). Only after a step that brings money to the wallet (_HOME_STEP): "close my sui long and put it in my wallet"
     # is a close and then a withdrawal, and "please put it back in my wallet" is still the undo question
@@ -241,7 +249,7 @@ def tidy_wording(msg, history=None):
     t = re.sub(r'^(?:(?:can|could|would|will)\s+you\s+)(?:please\s+)?(?=(?:get|take|pull(?!\s+up)|withdraw|swap|convert|send|lend|deposit|move)\b)', '', t, flags=re.I)
     t = re.sub(r'^withdraw\s+it\s*:\s*', 'withdraw ', t, flags=re.I)
     if not re.search(r'\b(?:clos(?:e|ing)|positions?|longs?|shorts?|perps?|margin|aftermath)\b', t, re.I):   # "close my sui long then withdraw it": the withdraw is the next step (2026-11-13)
-        t = re.sub(r'[\s,]*(?:and\s+)?withdraw\s+(?:it|them)\s*[.!]*$', '', t, flags=re.I)
+        t = re.sub(r'(?<![\s,])[\s,]*(?:and\s+)?withdraw\s+(?:it|them)\s*[.!]*$', '', t, flags=re.I)   # starts where its run starts (above)
     t = re.sub(r'^(?:get|take|pull)\s+((?:\d[\d.,]*|all|half)\s+\w+)\s+(?:back\s+)?out\s+of\s+', r'withdraw \1 from ', t, flags=re.I)
     try:
         t = plain_wording(t)                          # everyday verbs and wordings the readers did not know (hunt 2026-11-13)
@@ -292,7 +300,11 @@ def verbless_order(t):
         v = re.sub(r'(, swap it to [A-Za-z][A-Za-z0-9]{1,9})\s+(?:for|in|into|to)\s+(?:my|this|the)\s+wallet\s*[.!]*$', r'\1, keep it in my wallet', v, flags=re.I)
         v = re.sub(r'(?<![,;])\s+(?:and\s+)?(?:then\s+)?make\s+(?:that|it|them)\s+(?=[A-Za-z][A-Za-z0-9]{1,9}\b)', ', swap it to ', v, flags=re.I)
     v = re.sub(r'^(withdraw\s+[^,;]*?)\s+(?:back\s+)?(?:in)?to\s+my\s+wallet\s*[.!]*$', r'\1', v, flags=re.I)   # the wallet is where a withdrawal lands anyway
-    v = re.sub(r'[\s,;]*(?:and\s+)?(?:then\s+)?all\s+(?:of\s+)?(?:what\s+comes\s+out|the\s+(?:output|result|proceeds|resulting\s+[A-Za-z][A-Za-z0-9]{1,9}))\s+goes?\s+(?:in|into|on|to)\s+', ', then lend it on ', v, flags=re.I)
+    if re.search(r'all\s+(?:of\s+)?(?:what\s+comes\s+out|the\s+(?:output|result|proceeds|resulting\s+[A-Za-z][A-Za-z0-9]{1,9}))\s+goes?\s+(?:in|into|on|to)\s', v, re.I):
+        # only when its words are there (as the pattern reads them: "toall the output …" too): the run in front is walked again from
+        # each of its characters (slow on a long ", , , …", 2026-12-04), and this one ends on a space, so a later match may start inside
+        # a run — not cut to the run's start like the others
+        v = re.sub(r'[\s,;]*(?:and\s+)?(?:then\s+)?all\s+(?:of\s+)?(?:what\s+comes\s+out|the\s+(?:output|result|proceeds|resulting\s+[A-Za-z][A-Za-z0-9]{1,9}))\s+goes?\s+(?:in|into|on|to)\s+', ', then lend it on ', v, flags=re.I)
     v = re.sub(r'([;,])\s*then\s+(?:to\s+|into\s+)?([A-Za-z][A-Za-z0-9]{1,9})\s*(?=[;,])', lambda x: '%s swap it to %s' % (x.group(1), x.group(2)) if isc(x.group(2)) else x.group(0), v, flags=re.I)
     v = re.sub(r'^(withdraw\b[^;]*?, swap it to [A-Za-z][A-Za-z0-9]{1,9})\s*[.!]*$', r'\1, keep it in my wallet', v, flags=re.I)
     return v if v != u else t
@@ -364,6 +376,7 @@ def chat_looks_secret(chat, run_min=12):
 from .readguard import G_LEND_MKT, G_STOP, G_VERB_RE, _gnum  # noqa: E402
 from .situations import LATER_RE  # noqa: E402
 from .wordings import plain_wording  # noqa: E402
+from . import stepgaps as STEPGAPS  # noqa: E402
 from .chainreads import all_balances, ckey  # noqa: E402
 from .lending import lend_token  # noqa: E402
 from .chains import chain_market  # noqa: E402

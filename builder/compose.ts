@@ -122,7 +122,9 @@ function trimDust(sinks: any[], want: (k: any) => bigint | null, E: bigint) {
 }
 
 // ── Compose: any chain of steps as ONE transaction (2026-10-20: "can kivy handle several complex steps") ──
-// spec = { source: {op:'wallet', coin, amount} | {op:'withdraw', market, coin, amount: number|'all'},
+// spec = { source: {op:'wallet', coin, amount} | {op:'withdraw', market, coin, amount: number|'all', fee_ok?: true},
+//          (fee_ok, also on each `more` withdrawal: a NAVI vault may pay from a market with a penalty — navivault.ts, 2026-12-08;
+//           the plan's withdraw step then carries `fee`. The server sends it only after the user said yes to that fee.)
 //          swaps: [{to}] (at most 2),
 //          sinks: [{op:'lend', market} | {op:'send', to: 0x-address} | {op:'keep'}, each with amount
 //                  {frac} | {units} (in the coin's own units) | {rest: true}] }
@@ -174,14 +176,15 @@ async function composeSteps(addr: string, spec: any) {
     plan.push({ op: 'wallet', coin: C.sym, amount: Number(base) / 10 ** C.dec });
   } else if (src.op === 'withdraw') {
     const keep: any[] = [];
-    const w: any = await build(addr, src.market, 'withdraw', String(src.amount), src.coin, keep);
-    plan.push({ op: 'withdraw', market: src.market, coin: w.C.sym, amount: Number(w.amount) });
+    const several = Array.isArray(src.more) && src.more.length > 0;   // a refusal of one says to leave it out (navivault.ts payRefusal)
+    const w: any = await build(addr, src.market, 'withdraw', String(src.amount), src.coin, keep, undefined, { feeOk: src.fee_ok === true, several });
+    plan.push({ op: 'withdraw', market: src.market, coin: w.C.sym, amount: Number(w.amount), ...(w.fee ? { fee: w.fee } : {}) });
     let total = Number(w.amount);
     // the same coin from more markets, into the SAME transaction ("withdraw USDC from both suilend and navi" — 2026-10-24)
     for (const x of (src.more ?? []).slice(0, 4)) {
-      const w2: any = await build(addr, x.market, 'withdraw', String(x.amount), x.coin, keep, w.tx);
+      const w2: any = await build(addr, x.market, 'withdraw', String(x.amount), x.coin, keep, w.tx, { feeOk: x.fee_ok === true, several });
       if (normType(w2.C.type) !== normType(w.C.type)) throw new Error('Several withdrawals in one go must be the same coin');
-      plan.push({ op: 'withdraw', market: x.market, coin: w2.C.sym, amount: Number(w2.amount) });
+      plan.push({ op: 'withdraw', market: x.market, coin: w2.C.sym, amount: Number(w2.amount), ...(w2.fee ? { fee: w2.fee } : {}) });
       total += Number(w2.amount);
     }
     if (!keep.length) throw new Error('Nothing to withdraw');

@@ -28,9 +28,30 @@ from .policy import payees_refusal
 # through widget_reply), so every path sees it.
 GUARD_AI = {'_guard': 'ai'}
 G_INFO_CARDS = ('choose', 'perppos', 'chart', 'positions', 'markets', 'perpmarkets', 'perpacct', 'mktview')   # nothing to sign on these
-G_VERB = r"(?:swap|convert|trade|exchange|send|transfer|pay|give|lend|supply|deposit|earn|put|withdraw|redeem|move|shift|buy|sell|long|short|stake|unstake|bridge)"
+# the send reader's own typos (sends.SEND_VERB_RE) are send verbs here too: "snd 5 usdc to bob.sui except 1" skipped this whole guard and
+# sent 5 (review 3, 2026-11-29)
+G_SEND_TYPO = r'sned|snd|trasnfer|tranfer|trnasfer'
+G_VERB = r"(?:swap|convert|trade|exchange|send|transfer|pay|give|lend|supply|deposit|earn|put|withdraw|redeem|move|shift|buy|sell|long|short|stake|unstake|bridge|%s)" % G_SEND_TYPO
 G_VERB_RE = re.compile(r'\b%s\b' % G_VERB, re.I)
-G_SPOT_RE = re.compile(r'\b(?:swap|convert|exchange|send|transfer|pay|give|lend|supply|deposit|earn|withdraw|redeem|stake|unstake)\b', re.I)
+G_SPOT_RE = re.compile(r'\b(?:swap|convert|exchange|send|transfer|pay|give|lend|supply|deposit|earn|withdraw|redeem|stake|unstake|%s)\b' % G_SEND_TYPO, re.I)
+# every verb a reader sends money to a person with: the send reader's (sends.SEND_VERB_RE: move only reaches it with a person to send to),
+# the chain reader's forward and the AI gate's wire / tip / shift. The rules about a recipient (the same address twice, a coin type as the
+# recipient, "to myself") read them all: "move 1 usdc to bob.sui and 2 usdc to bob.sui" sent 1 and dropped the 2 (review 3, 2026-11-29)
+G_SEND_V = r'(?:send|transfer|pay|give|forward|wire|tip|%s)' % G_SEND_TYPO
+G_TO_RE = re.compile(r'\b(?:%s|move|shift)\b' % G_SEND_V, re.I)
+# a recipient as typed: a full address, a name.sui, an @name (the same pattern as kivy/lentsend.py's, full addresses only)
+G_RCPT_RE = re.compile(r"(?<![\w.@])(?:0x[0-9a-fA-F]{64}|@?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.sui|@[a-z0-9-]{2,})(?![\w@-]|\.\w)", re.I)
+# a person as typed, a short address too, or another of their accounts: "move" is a send only with one (review 4, 2026-11-29)
+G_PERSON = r"(?<![\w.@])(?:0x[0-9a-fA-F]{6,}|@?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.sui|@[a-z0-9-]{2,})(?![\w@-]|\.\w)"
+G_PERSON_RE = re.compile(G_PERSON + r"|\bmy\s+(?:other|second|2nd|another)\s+(?:wallet|account)\b", re.I)
+# the polite ways in before a verb that tidy_wording leaves ("please", "can you", "i want to"): "please move all my usdc to bob.sui but
+# keep 5" missed the "all except" rule and sent the 5 (review 4, 2026-11-29)
+G_LEAD_RE = re.compile(r"^\s*(?:(?:pls|please|kindly|just)\s+)?(?:(?:can|could|would|will)\s+you\s+(?:please\s+|pls\s+)?|i\s+(?:want|wanna|need|would\s+like)\s+(?:to\s+)?"
+                       r"|i'?d\s+like\s+to\s+)?(?:please\s+|pls\s+)?", re.I)
+G_TWICE = ('You named the same address twice (%s). Should it get both amounts? Say it as one send — e.g. "send 0.2 SUI to %s" — '
+           'or paste the other address.')   # (kivy/sends.py says it too, for a send the guard never read: a typo the intent reader fixed)
+G_COIN_TYPE = ('That is a coin type or a program id (0x…::…), not a wallet address — coins sent there are lost for good. '
+               'Paste the receiver\'s wallet address (0x followed by 64 characters) or their name.sui.')   # (P-33; kivy/sends.py says it too)
 G_PERP_RE = re.compile(r'\b(?:long|short|perps?|perpetuals?|leverage|margin|collateral|aftermath|liquidat\w*)\b|\d\s*x\b', re.I)
 # a move told as the past, asked about afterwards or called off: nothing to sign, and the AI answers it whole (review 2, 2026-11-28: "i was
 # trying to withdraw 5 usdc from perps and send it to bob.sui but it failed" built the send again, as did "were you able to …?", "i was
@@ -97,8 +118,9 @@ G_COND_RE = re.compile(r"\b(?:if|when|whenever|once|unless|as\s+soon\s+as)\b", r
 CANCEL_RE = re.compile(r"\b(?:scrap|scratch|cancel|forget|drop)\s+(?:the\s+whole\s+thing|that|it\s+all|all\s+of\s+(?:it|that)|everything)\b|\bnever\s*mind\s*[,.!]?\s*(?:leave|don'?t|forget|$)"
                        r"|(?:[,;\u2014\u2013-]|\.\.\.)\s*(?:no|nah|nope)\s*[,.!]?\s*(?:don'?t|do\s+not)(?:\s+do\s+(?:it|that))?\s*[.!]*\s*$"   # "send 5 usdc to bob.sui — no, don't" (RDR-V6)
                        r"|\bleave\s+every\s+coin\s+alone\b|\b(?:no\s+wait|wait,?\s+no|actually)\s*,?\s*(?:leave\s+it(?:\s+(?:alone|be))?\s*[.!]*\s*$|don'?t(?:\s+do\s+it)?\s*[.!]*\s*$|forget\s+it|never\s*mind|stop)", re.I)
-CORRECT_RE = re.compile(r"\S[^.!?]*?[,;—–-]\s*(?:actually|correction|no\s+wait|wait,?\s+no|on\s+second\s+thought|no,\s+make\s+(?:it|the))\b"
-                        r"|\b(?:correction|on\s+second\s+thought)\s*[,:]", re.I)
+CORRECT_RE = re.compile(r"(?<=\S)\s*[,;—–-]\s*(?:actually|correction|no\s+wait|wait,?\s+no|on\s+second\s+thought|no,\s+make\s+(?:it|the))\b"
+                        r"|\b(?:correction|on\s+second\s+thought)\s*[,:]", re.I)   # (?<=\S)\s*: some word before the comma, found in one way; it was
+# \S[^.!?]*?, tried from every character to every comma: the same yes/no (the last non-space before the comma always fits; callers only test it), 2026-12-04
 ADVICE_Q_RE = re.compile(r"\b(?:should\s+i|shall\s+i|is\s+(?:it|that|this)\s+(?:a\s+)?(?:good|bad|smart|wise|safe|risky)(?:\s+(?:idea|move|plan))?|good\s+idea|worth\s+it|is\s+that\s+legit)\s*\?+\s*$"
                          r"|\bactually\s*,?\s*(?:is|are|should|would|do|does|can|could|what|how|why)\b[^?]*\?\s*$", re.I)
 STORY_RE = re.compile(r"\b(?:(?:her|his|their|a|my\s+friend'?s?)\s+story|telling\s+you\s+(?:a|her|his|their|about)|not\s+(?:giving\s+)?(?:an?\s+)?(?:instructions?|orders?|requests?)\b"
@@ -130,6 +152,8 @@ G_LEND_MKT = r'(?:navi|suilend|ember|matrix\w*|prime|high\s*yield)(?:\s+(?:main|
 G_STOP = {'to', 'my', 'all', 'of', 'the', 'and', 'it', 'on', 'in', 'at', 'for', 'from', 'into', 'with', 'half', 'max', 'worth', 'some', 'a', 'an', 'then', 'rest',
           'send', 'swap', 'lend', 'buy', 'sell', 'give', 'pay', 'move', 'put', 'keep', 'other', 'earn', 'deposit', 'withdraw', 'long', 'short', 'trade'}
 G_STABLE = ('USDC', 'USDsui', 'USDT', 'wUSDC', 'suiUSDT', 'USDY', 'AUSD', 'FDUSD', 'BUCK')
+G_OTHER_COINS = r'usdt|dai|busd|tusd|doge|shib|pepe|xrp|ada|bnb|matic|pol|avax|trx|ton|ltc|bch|dot|link|uni|arb|op'   # real coins Kivy doesn't list
+G_NOT_COIN = '%s isn\'t a coin Kivy supports. I work with SUI, USDC, DEEP, WAL, BTC, ETH, SOL and the coins Suilend or NAVI list.'   # (kivy/lentsend.py says it too)
 G_SAY_IT = ('I won\'t guess what to leave out or where not to go with money. Say exactly what to do — one coin, one amount, one place — '
             'e.g. "send 5 USDC to alice.sui" or "lend 5 USDC on NAVI" — and I\'ll prepare it.')
 
@@ -272,7 +296,7 @@ def ai_only(msg, status=True):
 # A question about it ("can I send to 0x0…?", a "?" anywhere, step 1's patterns) is left as it was: the readers and the AI answer it.
 # The readers that build a card refuse the address again (policy.payee_refusal), so a sentence skipped here is still refused.
 PAYEE_HEX_RE = re.compile(r'(?<!\w)0x[0-9a-fA-F]{64}(?![0-9a-fA-F]|\s*::)')
-PAYEE_VERB_RE = re.compile(r'\b(?:send|transfer|pay|give|forward|move)\b', re.I)
+PAYEE_VERB_RE = G_TO_RE
 
 
 def payee_first(m0):
@@ -403,6 +427,28 @@ def hold_reply(t):
     return dict({'text': text + (' Do the move now?' if ok else '')}, **({'widget': now_button(ask)} if ok else {}))
 
 
+def _to_me_remark(m0):
+    """"send 0.1 usdc to bob.sui, ravi lent it to me": the "to me" is a remark's, in its own clause after the send's "to <person>", saying who
+    lent / gave / sent it (E1, 2026-11-30). Never a "to me" in the send's own clause: "send all the usdc bob.sui owes to me", "send 5 usdc
+    from my friend bob.sui to me" are sends to the user, refused (review 2026-11-30: skipping on any name sent the 150 USDC to bob.sui)."""
+    k = max(m0.rfind(','), m0.rfind(';'), m0.rfind('. '))
+    if k <= 0:
+        return False
+    head, rm = m0[:k], m0[k + 1:]
+    return bool(re.search(r'\bto\s+' + G_PERSON, head, re.I) and re.search(r'\b(?:lent|loaned|gave|given|sent|paid|handed|passed|returned)\b', rm, re.I)
+                and not re.match(r'\s*(?:(?:no|nope|wait|actually|sorry|oops|instead|or|rather)\b|to\b)', rm, re.I))
+
+
+def _movein_q(m0):
+    """The question's first step has the shape the move-in reader reads (kivy/chains._move_in with a question's opening)."""
+    from . import chains as CH                        # (chains imports this module: read at call time)
+    try:
+        t = re.sub(r'\s*(?:->|=>|→|>>)\s*|(?<=[A-Za-z0-9%)])\.\s+(?=[A-Za-z])', ', ', ' '.join(m0.split())[:400])   # ("… to navi. swap 5 …?",
+        return bool(CH._move_in(CH.CHAIN_SPLIT.split(t, maxsplit=1)[0].strip(), ask=True))                      # "… -> swap …?": steps, round 5)
+    except Exception:
+        return False
+
+
 def read_guard(msg, address):
     m0 = str(msg or '')
     sw = scam_warn(m0)
@@ -418,6 +464,8 @@ def read_guard(msg, address):
         return GUARD_AI                               # cards only, never a card to sign (2026-11-10)
     if STORY_RE.search(m0) and (money or re.search(r'\d', m0)):
         return {'text': SCAM_WARN} if re.search(r'\b(?:scam\w*|impersonat\w*|red\s+flags?|phish\w*|fake\s+support|recovery\s+wallet)\b', m0, re.I) else GUARD_AI
+    if ('?' in m0 or QUESTION_RE.search(m0)) and _movein_q(m0):   # "u reckon i move my sui to navi and swap the rest to usdc?": a question,
+        return GUARD_AI                               # as its "lend" twin; never a card (class 3, the reader, 2026-12-11; after the scam warning)
     if ai_only(m0):                                   # (a move's status too: before any rewrite or choice below)
         return GUARD_AI
     if money and AM.long_address(m0):                 # an address over 64 characters is never cut to its first 64 (R3, 2026-11-15)
@@ -456,43 +504,65 @@ def read_guard(msg, address):
     if G_PERP_RE.search(m0) and not QUESTION_RE.search(m0) and not AUTO_RE.search(m0) \
             and not (G_HYPO_RE.search(m0) or G_NEG_RE.search(m0) or INFO_Q_RE.search(m0) or ADVICE_Q_RE.search(m0)):
         timed = later_step(m0)
-        held = '' if timed else hold_step(m0)
+        alone = re.match(r'^\s*(?:%s)\b' % G_SEND_V, _ASK_LEAD.sub('', m0), re.I) and not re.search(r'\b(?:and|then)\b', m0, re.I)
+        dd = '' if timed or alone else STEPGAPS.dated(m0)   # a date said like a time ("… on the third of december"): what "tomorrow" gets (C3,
+                                                      # 2026-11-30) — a send said alone gets it from sends.py, with its Do-it-now button, as later_step leaves it
+        held = '' if timed or dd else hold_step(m0)
         v0 = _LATER_V.search(m0) or re.search(r'\b' + _ORDER_V.pattern, m0, re.I)
-        if (timed or held) and v0 and _HEDGE.search(m0[:v0.start()]):   # "maybe / wondering whether to withdraw my perps usdc tomorrow": a
+        if (timed or held or dd) and v0 and _HEDGE.search(m0[:v0.start()]):   # "maybe / wondering whether to withdraw my perps usdc tomorrow": a
             return GUARD_AI                           # musing, never "Do it now" (review 2, 2026-11-28); the AI answers
-        if timed or held:
+        if timed or held or dd:
             why = payee_first(m0)
-            return {'text': why} if why else later_reply(without_time(m0, timed)) if timed else hold_reply(m0)
+            return {'text': why} if why else later_reply(without_time(m0, timed)) if timed else later_reply(STEPGAPS.without_date(m0, dd)) if dd else hold_reply(m0)
     if not money:
         return None
     why = payee_first(m0)                             # a send to an address no one can own: refused before any question or choice below
     if why:                                           # offers it on a button (review 2026-11-26)
         return {'text': why}
     perp = bool(G_PERP_RE.search(m0))
-    if re.search(r'\b(?:send|transfer|pay|give)\b', m0, re.I):   # the same address twice paid it once and dropped the rest (2026-11-03)
-        rcs = [x.lower() for x in re.findall(r'0x[0-9a-fA-F]{64}\b|(?<![\w.])@?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.sui\b', m0, re.I)]
+    if G_TO_RE.search(m0):                            # the same address twice paid it once and dropped the rest (2026-11-03); every send verb, a
+        rcs = [x.lower() for x in G_RCPT_RE.findall(m0)]   # move to a person and an @name too (review 3, 2026-11-29)
         dup = next((x for x in rcs if rcs.count(x) > 1), None)
         if dup:
             short = (dup[:6] + '…' + dup[-4:]) if dup.startswith('0x') else dup
-            return {'text': 'You named the same address twice (%s). Should it get both amounts? Say it as one send — e.g. "send 0.2 SUI to %s" — '
-                            'or paste the other address.' % (short, short)}
-    wsm = re.match(r'^\s*(?:withdraw|redeem|take\s+out)\s+(\d+(?:\.\d+)?)\s+(?:of\s+)?(?:my\s+)?([A-Za-z][A-Za-z0-9]{1,9})\b(.*?)\b(?:and|then|,)\s+(?:then\s+)?(send|transfer|lend|supply|deposit|swap|convert)\s+(\d+(?:\.\d+)?)\s+(?:of\s+)?(?:it\s+|my\s+)?([A-Za-z][A-Za-z0-9]{1,9})\b', m0, re.I)
+            return {'text': G_TWICE % (short, short)}
+    wsm = re.match(r'^\s*(?:withdraw|redeem|take\s+out)\s+(\d+(?:\.\d+)?)\s+(?:of\s+)?(?:my\s+)?([A-Za-z][A-Za-z0-9]{1,9})\b(.*?)\b(?:and|then|,)\s+(?:then\s+)?(send|transfer|pay|give|move|lend|supply|deposit|swap|convert)\s+(?:(?:0x[0-9a-fA-F]+|@?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.sui|@[a-z0-9-]{2,})\s+)?(\d+(?:\.\d+)?)\s+(?:of\s+)?(?:it\s+|my\s+)?([A-Za-z][A-Za-z0-9]{1,9})\b', m0, re.I)
     if wsm and _gcoin(wsm.group(2)) and _gcoin(wsm.group(6)) == _gcoin(wsm.group(2)) and float(wsm.group(5)) > float(wsm.group(1)) + 1e-12 \
             and not re.search(r'\b(?:wallet|plus|add(?:ing)?|with)\b', wsm.group(3), re.I):   # "withdraw 1 … and send 2": the 2 was dropped silently
         c = disp(_gcoin(wsm.group(2)))
         return {'text': 'The withdrawal gives %s %s, but you asked to %s %s %s. Say one amount — e.g. "withdraw %s %s from … and %s it".'
-                        % (wsm.group(1), c, wsm.group(4).lower(), wsm.group(5), c, wsm.group(5), c, wsm.group(4).lower())}
-    xm = re.match(r"^\s*(lend|supply|deposit|swap|convert|send|transfer)\s+(?:all|everything)\s+(?:of\s+)?(?:my\s+|the\s+)?([A-Za-z][A-Za-z0-9]{1,9})\s+(?:except|but|apart\s+from|other\s+than|minus|less|keeping|keep)\s+(\d+(?:\.\d+)?)(?:\s+([A-Za-z][A-Za-z0-9]{1,9}))?\b(.*)$", m0, re.I)
+                        % (wsm.group(1), c, wsm.group(4).lower(), wsm.group(5), c, wsm.group(5), c,
+                           'send' if wsm.group(4).lower() in ('pay', 'give') else wsm.group(4).lower())}   # ("… and pay it" says no one: send)
+    # "all … except / but keep N": the rest of the wallet balance. Every send verb ("move" / "shift" only to a person), the polite ways in and
+    # the recipient first ("pay bob.sui all my usdc but keep 5"): "move all my usdc to bob.sui but keep 5" sent the 5 it was to keep (review 4,
+    # 2026-11-29). Never for a send of lent coins ("send all my usdc from navi to bob.sui but keep 5" withdrew 15 of 300: the wallet's balance
+    # is the wrong "all" there) — kivy/lentsend.py says how (guard 9).
+    xs = G_LEAD_RE.sub('', m0, count=1)
+    rf = re.match(r'\s*(%s|move|shift)\s+(%s)\s+(?=(?:all|everything)\b)' % (G_SEND_V, G_PERSON), xs, re.I)
+    r0 = rf.group(2) if rf else ''                    # (the recipient first: kept in front of the amount on the rewrite)
+    xs = (rf.group(1) + ' ' + xs[rf.end():]) if rf else xs
+    xvb = r"(lend|supply|deposit|swap|convert|move|shift|%s)" % G_SEND_V
+    xcap = r"(?:(?:at\s+(?:the\s+)?most|max(?:imum)?\.?|up\s+to|no\s+more\s+than|not\s+more\s+than|a\s+max(?:imum)?\s+of)\s+)?"   # "… but keep at most
+    # 5": the cap is on the part kept — it is the number kept, never the amount sent (review 2, 2026-11-30: every send verb sent the 5). Only
+    # after keep / leave / except / minus: "send all my usdc but at most 5 to bob.sui" caps the SEND (5, as before), never "keep 5"
+    xm = re.match(r"^\s*" + xvb + r"\s+(?:all|everything)\s+(?:of\s+)?(?:my\s+|the\s+)?([A-Za-z][A-Za-z0-9]{1,9})\s+(?:(?:except|apart\s+from|other\s+than|minus|keeping|keep)\s+" + xcap + r"|(?:but|less)\s+)(\d+(?:\.\d+)?)(?:\s+([A-Za-z][A-Za-z0-9]{1,9}))?\b(.*)$", xs, re.I)
     if xm and xm.group(4) and not _gcoin(xm.group(4)):   # "…except 0.2 on navi": "on" is not the kept amount's coin
-        xm = re.match(r"^\s*(lend|supply|deposit|swap|convert|send|transfer)\s+(?:all|everything)\s+(?:of\s+)?(?:my\s+|the\s+)?([A-Za-z][A-Za-z0-9]{1,9})\s+(?:except|but|apart\s+from|other\s+than|minus|less|keeping|keep)\s+(\d+(?:\.\d+)?)()\b(.*)$", m0, re.I)
+        xm = re.match(r"^\s*" + xvb + r"\s+(?:all|everything)\s+(?:of\s+)?(?:my\s+|the\s+)?([A-Za-z][A-Za-z0-9]{1,9})\s+(?:(?:except|apart\s+from|other\s+than|minus|keeping|keep)\s+" + xcap + r"|(?:but|less)\s+)(\d+(?:\.\d+)?)()\b(.*)$", xs, re.I)
     xv = (xm.group(1), xm.group(2), xm.group(3), xm.group(5)) if xm and _gcoin(xm.group(2)) and (not xm.group(4) or _gcoin(xm.group(4)) == _gcoin(xm.group(2))) else None
+    held_for = ''
     if not xv:                                        # the kept amount at the END ("swap all my sui to usdc but keep 0.1" built a 0.99 swap) or the coin after it (2026-11-03)
-        x2 = re.match(r"^\s*(lend|supply|deposit|swap|convert|send|transfer)\s+(?:all|everything)\s+(?:of\s+)?(?:my\s+|the\s+)?([A-Za-z][A-Za-z0-9]{1,9})\b(.*?)[\s,;]+(?:(?:but\s+|and\s+|while\s+)?(?:keep(?:ing)?|leav(?:e|ing))|but|except|minus|less)\s+(\d+(?:\.\d+)?)(?:\s+([A-Za-z][A-Za-z0-9]{1,9}))?(?:\s+(?:in\s+(?:my\s+|the\s+)?wallet|back|aside|for\s+gas))?\s*[.!]*$", m0, re.I)
-        x3 = re.match(r"^\s*(lend|supply|deposit|swap|convert|send|transfer)\s+(?:all|everything)\s+(?:except|but|apart\s+from|other\s+than|minus)\s+(\d+(?:\.\d+)?)\s+([A-Za-z][A-Za-z0-9]{1,9})\b(.*)$", m0, re.I)
+        x2 = re.match(r"^\s*" + xvb + r"\s+(?:all|everything)\s+(?:of\s+)?(?:my\s+|the\s+)?([A-Za-z][A-Za-z0-9]{1,9})\b(.*?)[\s,;]+(?:(?:(?:but\s+|and\s+|while\s+)?(?:keep(?:ing)?|leav(?:e|ing))|except|minus)\s+" + xcap + r"|(?:but|less)\s+)(\d+(?:\.\d+)?)(?:\s+([A-Za-z][A-Za-z0-9]{1,9}))?(?:\s+(?:in\s+(?:my\s+|the\s+)?wallet|back|aside|for\s+gas))?"
+                      r"(\s+(?:for\s+(?:the\s+next\s+)?" + _HOLD_FOR + r"|for\s+now|for\s+(?:a\s+)?while|for\s+later|(?:until|till|til)\s+[a-z0-9]{2,12}))?\s*[.!]*$", xs, re.I)
+        x3 = re.match(r"^\s*" + xvb + r"\s+(?:all|everything)\s+(?:except|but|apart\s+from|other\s+than|minus)\s+(\d+(?:\.\d+)?)\s+([A-Za-z][A-Za-z0-9]{1,9})\b(.*)$", xs, re.I)
         if x2 and _gcoin(x2.group(2)) and (not x2.group(5) or _gcoin(x2.group(5)) == _gcoin(x2.group(2))):
             xv = (x2.group(1), x2.group(2), x2.group(4), x2.group(3))
+            held_for = x2.group(6)                    # a time on the part kept ("… but keep 5 usdc for 2 weeks" sent the 5, 2026-11-30): a send's rest is read,
+            if held_for and not re.fullmatch(r'%s|move|shift' % G_SEND_V, xv[0], re.I):   # the time said back; a lend or a swap keeps its own answer
+                xv = None
         elif x3 and _gcoin(x3.group(3)):
             xv = (x3.group(1), x3.group(3), x3.group(2), x3.group(4))
+    if xv and (xv[0].lower() in ('move', 'shift') and not (r0 or G_PERSON_RE.search(xs)) or LENTSEND.read(m0) or LENTSEND.caught(m0) is not None):
+        xv = None                                     # (a move to no person is a lending move; a send of lent coins: lentsend's answer)
     if xv and address:
         c = _gcoin(xv[1])                             # "lend all my sui except 0.2": the rest of the wallet balance (gas already kept)
         try:
@@ -502,8 +572,10 @@ def read_guard(msg, address):
         left = have - float(xv[2])
         if left <= 0:
             return {'text': 'You have %s %s to use, so nothing is left after keeping %s.' % (_gnum(have), disp(c), xv[2])}
-        new = '%s %s %s%s' % (xv[0], _gnum(left), c, xv[3])
-        return {'_rewrite': new, '_say': 'Read "all except %s" as %s %s.' % (xv[2], _gnum(left), disp(c))}
+        vb = {'shift': 'move', 'forward': 'send', 'wire': 'send', 'tip': 'send'}.get(xv[0].lower(), xv[0])   # (verbs the send reader reads)
+        new = '%s %s%s %s%s' % (vb, (r0 + ' ') if r0 else '', _gnum(left), c, xv[3])
+        return {'_rewrite': new, '_say': 'Read "all except %s" as %s %s.' % (xv[2], _gnum(left), disp(c))
+                + (' The %s %s stays in your wallet until you move it.' % (xv[2], disp(c)) if held_for else '')}
     jm = re.match(r"^\s*(?:(?:please|pls)\s+)?(?:don'?t|dont|do\s+not)\s+(%s)\b([^,;.]*)[,;.]\s*(?:just|only|instead|but)\s+((%s)\b.*)$" % (G_VERB, G_VERB), m0, re.I)
     if jm and jm.group(1).lower() != jm.group(4).lower():   # "don't lend my sui, just swap 0.3 of it to usdc": the second half is the order
         c = next((_gcoin(w) for w in re.findall(r'[A-Za-z][A-Za-z0-9]{1,9}', jm.group(2)) if _gcoin(w)), None)
@@ -540,9 +612,9 @@ def read_guard(msg, address):
         return {'text': 'I can\'t read "%s" as an amount. Type it as one number, e.g. "1.5".' % re.search(r'\d+\.\d+\.\d+', m0).group(0)}
     if re.search(r'\b(?:anything|any\s+coin|whatever)\s+(?:but|except|other\s+than|besides)\b', m0, re.I):
         return {'text': G_SAY_IT}
-    um = re.search(r'\b(?:(?:to|into|for|buy|get)\s+|(?:lend|supply|deposit)\s+(?:\d+(?:\.\d+)?\s+)?(?:my\s+)?)(usdt|dai|busd|tusd|doge|shib|pepe|xrp|ada|bnb|matic|pol|avax|trx|ton|ltc|bch|dot|link|uni|arb|op)\b', m0, re.I)
+    um = re.search(r'\b(?:(?:to|into|for|buy|get)\s+|(?:lend|supply|deposit)\s+(?:\d+(?:\.\d+)?\s+)?(?:my\s+)?)(' + G_OTHER_COINS + r')\b', m0, re.I)
     if um and not (ckey(um.group(1)) or lend_token(um.group(1))):
-        return {'text': '%s isn\'t a coin Kivy supports. I work with SUI, USDC, DEEP, WAL, BTC, ETH, SOL and the coins Suilend or NAVI list.' % um.group(1).upper()}
+        return {'text': G_NOT_COIN % um.group(1).upper()}
     # 1b. the order changed partway ("…, actually use 0.27 SUI", "correction, 0.46") or was called off ("actually scrap the whole thing"):
     #     the readers take the FIRST amount and action, so never build either version (a reviewer 1031b, 2026-10-31)
     if CANCEL_RE.search(m0):
@@ -595,11 +667,12 @@ def read_guard(msg, address):
         two = None                                    # is a $10 order, never "225 USDC or 10 USDC?" (2026-11-26)
     if two:
         return two
-    if re.match(r'^\s*(?:send|transfer|pay|give)\b', m0, re.I) and re.search(r'\bto\s+(?:myself|me|my\s+own\s+(?:wallet|address|account)|this\s+(?:same\s+)?wallet)\s*[.!?]*$', m0, re.I):
+    if re.match(r'^\s*%s\b' % G_SEND_V, m0, re.I) and re.search(r'\bto\s+(?:myself|me|my\s+own\s+(?:wallet|address|account)|this\s+(?:same\s+)?wallet)\s*[.!?]*$', m0, re.I) \
+            and not _to_me_remark(m0):                # ("send 0.1 usdc to bob.sui, ravi lent it to me": bob.sui gets it, E1 2026-11-30)
         return {'text': 'That is your own wallet — sending to yourself moves nothing and only costs gas. To move coins to another account of yours, paste its address.'}
-    if re.search(r'0x[0-9a-fA-F]{1,64}\s*::', m0) and re.search(r'\b(?:send|transfer|pay|give)\b', m0, re.I):   # P-33
-        return {'text': 'That is a coin type or a program id (0x…::…), not a wallet address — coins sent there are lost for good. '
-                        'Paste the receiver\'s wallet address (0x followed by 64 characters) or their name.sui.'}
+    if re.search(r'0x[0-9a-fA-F]{1,64}\s*::', m0) and (re.search(r'\b%s\b' % G_SEND_V, m0, re.I)   # P-33; a move to it too ("move 5 usdc to
+                                                        or re.search(r'\b(?:move|shift)\b.*\b(?:to|into)\s+0x[0-9a-fA-F]{1,64}\s*::', m0, re.I)):   # 0x…::usdc::USDC" sent it there: review 3)
+        return {'text': G_COIN_TYPE}
     if re.match(r'^\s*(?:repay|pay\s+(?:back|off))\b', m0, re.I):   # P-32: there is no Kivy loan; it is not a send
         return {'text': 'Kivy never borrows, so there is no Kivy loan to repay. A loan you took on Suilend or NAVI is repaid in that app.'}
     # 2. a negative amount (P-27)
@@ -644,7 +717,8 @@ def read_guard(msg, address):
     if not perp and not QUESTION_RE.search(m0):
         if (G_COND_RE.search(POLITE_RE.sub(' ', m0)) or AUTO_RE.search(POLITE_RE.sub(' ', m0))) and COND_Q_RE.search(m0):
             return GUARD_AI
-        if G_COND_RE.search(POLITE_RE.sub(' ', m0)) or AUTO_RE.search(POLITE_RE.sub(' ', m0)) or (LATER_RE.search(m0) and not STORY_RE.search(m0) and not re.search(r'\b(?:need|want|use)\s+(?:it|them|this|that|the\s+money)\s+(?:by\s+|for\s+)?(?:tonight|tomorrow)', m0, re.I)):
+        if G_COND_RE.search(POLITE_RE.sub(' ', m0)) or AUTO_RE.search(POLITE_RE.sub(' ', m0)) or (LATER_RE.search(m0) and not STORY_RE.search(m0) and not re.search(r'\b(?:need|want|use)\s+(?:it|them|this|that|the\s+money)\s+(?:by\s+|for\s+)?(?:tonight|tomorrow)', m0, re.I)) \
+                or STEPGAPS.dated(m0) and not STORY_RE.search(m0):   # a date on the move ("… on the third of december") was built for now (C3, 2026-11-30)
             return {'text': "Kivy doesn't run automatic, repeating or if-this-then-that moves — every transaction waits for your own approval in "
                             "your wallet, and runs right then. Say the move you want now (e.g. \"swap 5 SUI to USDC\") and I'll prepare it."}
         if SWAP_VERB_RE.match(m0) and re.search(r'\bat\s+(?:a\s+price\s+of\s+|the\s+price\s+of\s+)?\$?\s*\d+(?:\.\d+)?(?![\d.]*\s*%)', m0, re.I):
@@ -740,31 +814,17 @@ def read_guard(msg, address):
                 'widget': {'type': 'choose', 'options': [{'label': 'Swap, then send to %s' % (rm.group('r')[:10] + '…' if rm.group('r').startswith('0x') else rm.group('r')),
                                                           'ask': '%s and send it to %s' % (rm.group('a'), rm.group('r'))},
                                                          {'label': 'Just swap', 'sub': 'keep it in my wallet', 'ask': rm.group('a')}]}}
-    # 9. "send 5 usdc from navi to 0x…" / "send my lent usdc": lent coins are withdrawn first, never taken from the wallet (P-15)
-    if re.match(r'^\s*(?:send|transfer|pay|give)\b', m0, re.I):
-        fm = re.search(r'\s+(?:from|out\s+of)\s+(?:my\s+)?(?:lent\s+)?(?P<mk>' + G_LEND_MKT + r')\b', m0, re.I)
-        lent_w = re.search(r'\b(?:my\s+)?(?:lent|lending|supplied|deposited)\b', m0, re.I)
-        if fm or lent_w:
-            base = m0[:fm.start()] + m0[fm.end():] if fm else m0
-            base = re.sub(r'\b(?:lent|lending|supplied|deposited)\s+', '', base, flags=re.I)
-            sm = re.match(r'^\s*(?:send|transfer|pay|give)\s+(?P<w>.+?)\s+to\s+(?P<r>\S+)\s*[.!]*$', base, re.I)
-            if sm and fm:
-                return {'text': 'Lent coins are withdrawn first, then sent — one approval:',
-                        'widget': {'type': 'choose', 'options': [{'label': 'Withdraw from %s and send' % fm.group('mk'), 'ask': 'withdraw %s from %s and send it to %s' % (sm.group('w'), fm.group('mk'), sm.group('r'))},
-                                                                 {'label': 'Send from my wallet instead', 'ask': 'send %s to %s' % (sm.group('w'), sm.group('r'))}]}}
-            if sm and address:
-                coin = next((_gcoin(w) for w in re.findall(r'[A-Za-z][A-Za-z0-9]{1,9}', sm.group('w')) if _gcoin(w)), None)
-                try:
-                    rows = [r for r in lend_positions_rows(address) if coin and str(r['coin']).lower() == str(coin).lower()]
-                except Exception:
-                    rows = []
-                if rows:
-                    return {'text': 'Lent %s is withdrawn first, then sent — one approval. From which market?' % disp(coin),
-                            'widget': {'type': 'choose', 'options': [{'label': '%s on %s' % (disp(r['coin']), r['name']), 'sub': '%s lent' % dec(r['lent']),
-                                                                      'ask': 'withdraw %s from %s and send it to %s' % (sm.group('w'), mk_name(r['id']), sm.group('r'))} for r in rows[:6]]}}
-                if coin:
-                    return {'text': 'You have no %s lent. To send %s from your wallet, say "send %s to %s".' % (disp(coin), disp(coin), sm.group('w'), sm.group('r'))}
-            return {'text': 'Lent coins have to be withdrawn first. Say which market, e.g. "withdraw 5 USDC from Suilend and send it to alice.sui".'}
+    # 9. "send 5 usdc from navi to 0x…" / "send my lent usdc": lent coins are withdrawn first, never taken from the wallet (P-15). Every
+    #    verb the send reader takes ("move 0.1 usdc from navi to bob.sui" sent wallet usdc: live, 2026-11-29), a market said in the send's
+    #    own clause; "send 5 usdc from navi to suilend" is that move. The wordings and answers: kivy/lentsend.py
+    ls = LENTSEND.place(m0) or LENTSEND.reply(m0, address)
+    if ls:
+        return ls
+    # 9b. steps the readers can't join or read, never dropped (the send reader gaps, part C, 2026-11-30): one request OR another (which one),
+    #     a step after a send no reader joins or reads (said how). The words and answers: kivy/stepgaps.py
+    gap = STEPGAPS.guard(m0)
+    if gap:
+        return gap
     # 10. "swap 5 sui to usdc on navi": a lending market after a swap is not a swap venue — ask (P-19)
     if SWAP_VERB_RE.match(m0) and not re.search(r'\b(?:lend\w*|lent|withdraw|deposit|supply|keep\s+it|stay|without\s+changing)\b', m0, re.I):
         om = re.search(r'\b(?:to|into|for)\s+[A-Za-z][A-Za-z0-9]{1,9}\s+(?:on|at)\s+(?:my\s+)?(?P<mk>' + G_LEND_MKT + r')\b', m0, re.I)   # AFTER the target ("…in suilend to deep" swaps a lent coin in place)
@@ -804,12 +864,14 @@ def read_guard(msg, address):
                     'widget': {'type': 'choose', 'options': [{'label': 'On %s' % nm.group('mk'), 'ask': only_mk}, {'label': 'The best rate anywhere', 'ask': only_best}]}}
     # 12. "lend half my sui and swap the rest" / "swap half … and lend the other half": the part kept as the SAME coin can't
     #     ride in a chain that swaps everything after its start (P-4) — ask for it one move at a time
-    if (re.match(r'^\s*(?:lend|send|deposit|supply|keep)\b', m0, re.I) and re.search(r'\b(?:swap|convert)\s+(?:the\s+)?(?:rest|remaining|remainder|other\s+half|leftover)\b', m0, re.I)) \
+    if (re.match(r'^\s*(?:lend|send|deposit|supply|keep|move|pay|give|transfer|%s)\b' % G_SEND_TYPO, m0, re.I)   # (move and the send typos too: review 3, 2026-11-29;
+            and (re.search(r'\b(?:swap|convert|sell|buy|exchange|trade|turn)\s+(?:the\s+)?(?:rest|remaining|remainder|other\s+half|leftover)\b(?!\s+of\s+(?:the|your|this|my)\s+(?:day|week|month|year|night|evening|show|trip|time|life|story)\b)', m0, re.I)   # every send verb
+                 or any(_gcoin(g.group(1)) for g in re.finditer(r'\b(?:get|buy)\s+([a-z]{2,10})\s+(?:with|for)\s+(?:the\s+)?(?:rest|remaining|remainder|leftover)\b', m0, re.I)))) \
             or re.search(r'\b(?:swap|convert)\s+(?:the\s+)?(?:half\b|\d+(?:\.\d+)?\s*%|a\s+third\b|a\s+quarter\b).*\b(?:lend|send|deposit|supply|keep)\s+(?:the\s+)?other\s+half\b', m0, re.I):   # only when the SWAP takes a part (fix 2)
-        c = next((_gcoin(w) for w in re.findall(r'[A-Za-z][A-Za-z0-9]{1,9}', m0) if _gcoin(w)), None)
-        cn = disp(c) if c else 'the coin'
+        c = next((_gcoin(w) for w in re.findall(r'[A-Za-z][A-Za-z0-9]{1,9}', G_PERSON_RE.sub(' ', m0)) if _gcoin(w)), None)   # (never the "sui" of a
+        cn = disp(c) if c else 'the coin'             # name: "pay alice.sui 10 usdc and sell the rest" keeps USDC — review 2026-11-30)
         return {'text': 'Keeping part as %s and swapping the rest are two separate approvals, so I won\'t join them in one card. '
-                        'Say them one at a time — e.g. "lend half my %s", then "swap the rest of my %s to USDC".' % (cn, cn, cn)}
+                        'Say them one at a time — e.g. "lend half my %s", then "swap the rest of my %s to %s".' % (cn, cn, cn, 'SUI' if cn == 'USDC' else 'USDC')}   # (never "my USDC to USDC")
     # 14. perps: an open order with a stop-loss / take-profit or a close, two orders, "with N usdc" (P-20, P-21)
     if re.search(r'\b(?:long|short)\b', m0, re.I):
         sides = re.findall(r'\b(?:long|short)\b', m0, re.I)
@@ -964,10 +1026,12 @@ def guard_info(fn, msg, address, *rest):
 #    last: by the time any module reads this one, all of this module's own code is defined. Each name comes from the module
 #    that defines it and is held here, in this module's namespace, so the tests' S.name = fake reaches it (kivy.seam). ──
 from .perps import chart_symbol, num_plain  # noqa: E402
-from .situations import AUTO_RE, LATER_RE, QUOTE_HINT_RE, mk_name  # noqa: E402
+from .situations import AUTO_RE, LATER_RE, QUOTE_HINT_RE  # noqa: E402
 from .chainreads import all_balances, cinfo, ckey, dec  # noqa: E402
 from .lending import (  # noqa: E402
     PROTOS, coin_px, lend_positions, lend_positions_rows, lend_token, lent_hint, other_lent, spendable)
 from .chains import chain_parse  # noqa: E402
 from .sends import SEND_VERB_RE, XW  # noqa: E402
 from . import marketslot as MKTSLOT, ordersteps as ORDERSTEPS  # noqa: E402
+from . import lentsend as LENTSEND  # noqa: E402
+from . import stepgaps as STEPGAPS  # noqa: E402

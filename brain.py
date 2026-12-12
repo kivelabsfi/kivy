@@ -33,7 +33,7 @@ TOOLS = [{'functionDeclarations': [
      'parameters': {'type': 'OBJECT', 'properties': {'amount': {'type': 'STRING', 'description': 'the number the user typed, or all / max / half; leave EMPTY when they gave no amount (the card opens with a slider)'}, 'asset': {'type': 'STRING'},
                     'protocol': {'type': 'STRING', 'description': 'suilend or navi; leave empty for the higher rate'}},
                     'required': ['asset']}},
-    {'name': 'plan_send', 'description': 'Build a PLAN to send a coin from the WALLET to another address or .sui name (nothing is executed; the user approves in their wallet). Never for perps money: "send 5 usdc from perps to bob.sui" is built by Kivy from that sentence, in one approval.',
+    {'name': 'plan_send', 'description': 'Build a PLAN to send a coin from the WALLET to another address or .sui name (nothing is executed; the user approves in their wallet). Never for perps money or lent coins: "send 5 usdc from perps to bob.sui" and "send 5 usdc from navi to bob.sui" are built by Kivy from that sentence, in one approval.',
      'parameters': {'type': 'OBJECT', 'properties': {'amount': {'type': 'STRING', 'description': 'a number, or all / max / half of what the wallet holds'}, 'asset': {'type': 'STRING'},
                     'recipient': {'type': 'STRING', 'description': 'Full 0x address or a .sui name'}},
                     'required': ['amount', 'asset', 'recipient']}},

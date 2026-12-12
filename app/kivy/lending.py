@@ -264,8 +264,9 @@ def coin_px(coin):
 
 
 def coin_change(coin):
-    """24h price move, % — Bluefin's for Kivy's coins; a staked or bridged coin (vSUI, LBTC) moves with its base coin; a dollar coin is 0."""
-    ch = _PX.get('c') or {}
+    """24h price move, % — live market data for Kivy's coins (chainreads.changes: Aftermath perps, DeepBook; none when over 10 minutes old);
+    a staked or bridged coin (vSUI, LBTC) moves with its base coin; a dollar coin is 0."""
+    ch = changes()
     c = SPOT_IN.get(coin, coin)
     if c in ch:
         return ch[c]
@@ -505,15 +506,24 @@ def lend_positions_rows(address):
 
 
 def wd_preset(card, msg):
-    """"withdraw ALL my usdc from navi": the slider starts at the whole position (it started at 0 — live test 2026-10-25); "half" at half."""
+    """"withdraw ALL my usdc from navi": the slider starts at the whole position (it started at 0 — live test 2026-10-25); "half" at half;
+    "a third", "the third of my usdc", "quarter of my usdc" at that share (2026-11-30). A share of a share is asked first (the read guard):
+    never a preset."""
     w = card.get('widget') or {}
-    if w.get('type') == 'withdraw' and not w.get('preset'):
-        if re.search(r'\b(?:all|everything|max|entire|whole|full)\b', msg, re.I):
+    own = re.split(r'\s*[,;(]|\s+(?:for|because|since|as|so|which|that|cause|cuz|coz|while|but)\s+', msg, maxsplit=1, flags=re.I)[0]
+    fr = chain_amount(own)                            # a share of the request's own clause: "withdraw a third of all my usdc from navi" (it started at
+    if w.get('type') == 'withdraw' and not w.get('preset') and not AM.share_of_share(msg):   # ALL: the all-word was read first — review 2026-11-30); never
+        if fr[0] == 'frac' and 0 < fr[1] < 1 and not re.search(r'\b(?:minus|less|except|excluding|without|apart\s+from|other\s+than)\b', own, re.I):
+            # (one said in a remark — "…, a third of my usdc is on suilend" — never; nor one kept out of all: "all my usdc minus 25%")
+            w['preset'] = round(float(w.get('max') or 0) * fr[1], 9)
+        elif re.search(r'\b(?:all|everything|max|entire|whole|full)\b', msg, re.I):
             w['preset'] = w.get('max') or 0
         elif re.search(r'\bhalf\b', msg, re.I):
             w['preset'] = round(float(w.get('max') or 0) / 2, 9)
         elif AM.first_pct(msg) is not None and 0 < AM.first_pct(msg) <= 1:   # "withdraw 25% of my usdsui" — never a rate ("…, the apy is 5%")
             w['preset'] = round(float(w.get('max') or 0) * AM.first_pct(msg), 9)
+        elif fr[0] == 'frac' and 0 < fr[1] < 1:       # "withdraw the third / a third / quarter of my usdc from navi" started at ALL: the multi-step
+            w['preset'] = round(float(w.get('max') or 0) * fr[1], 9)   # reader's reading of a step's share, one reading (A1)
         elif not re.search(r'\d|\b(?:some|part|bit|little)\b', AM.plain_text(msg), re.I) and not AM.unread(msg):   # a rate or a date is not an amount; "a fifth" is not all (RDR-V3)
             w['preset'] = w.get('max') or 0           # no amount = all of it (KIVYSOUL: "A withdrawal with no amount = all of it")
         else:                                         # "withdraw 0.05 sui from navi sui high yield": the typed amount of that coin (2026-10-27)
@@ -570,6 +580,6 @@ def apr_of(p):
 #    last: by the time any module reads this one, all of this module's own code is defined. Each name comes from the module
 #    that defines it and is held here, in this module's namespace, so the tests' S.name = fake reaches it (kivy.seam). ──
 from .readguard import _gnum  # noqa: E402
-from .chainreads import _BAL, _PX, all_balances, cinfo, ckey, coin_icon, dec, prices, token_prices  # noqa: E402
-from .chains import CHAIN_PERPS, chain_market, fam_pick  # noqa: E402
+from .chainreads import _BAL, _PX, all_balances, changes, cinfo, ckey, coin_icon, dec, prices, token_prices  # noqa: E402
+from .chains import CHAIN_PERPS, chain_amount, chain_market, fam_pick  # noqa: E402
 from .txreads import rev_fee_pct, rev_lend_pct  # noqa: E402

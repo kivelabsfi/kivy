@@ -6,10 +6,10 @@ and tests that use them through server.py (S.name, kivy.seam) are unchanged."""
 # send_reply / xw_parse are called by widget_reply and intent_ask; XW is set per request by the Handler (server.py).
 # Imports: stdlib, settings, the earlier kivy modules and the leaf modules (config, patterns, intentwords) at the top;
 # the other reader modules at the END (they call each other in a cycle — see the note there).
-import difflib
 import re
 import threading
 import unicodedata
+from .closest import close_matches
 from . import amounts as AM
 from .config import K, disp
 from .intentwords import INTENT_STOP, QUESTION_RE
@@ -19,14 +19,29 @@ from .policy import payee_refusal, payees_refusal, short_system
 # ── Sending, read without the AI (2026-10-21: "Send all fund to this wallet : 0x…" was read as the coin FUD) ──
 SEND_VERB_RE = re.compile(r'^\s*(?:pls\s+|please\s+|can\s+you\s+|i\s+(?:want|wanna|need)\s+(?:to\s+)?)?(?:send|sned|snd|transfer|trasnfer|tranfer|trnasfer|pay|give|move)\b', re.I)
 SEND_SWEEP_RE = re.compile(r'\b(?:all|every|whole|entire)\s+(?:of\s+)?(?:my\s+|the\s+)?(?:funds?|money|assets?|coins?|tokens?|balances?|wallet|crypto|holdings|stuff)\b'
-                           r'|\b(?:send|transfer|move|give|pay)\s+(?:over\s+|out\s+)?everything\b|\beverything\s+(?:i\s+(?:have|own|hold)|in\s+(?:my|the)\s+wallet)\b|\bmy\s+whole\s+wallet\b', re.I)
+                           r'|\b(?:send|sned|snd|transfer|trasnfer|tranfer|trnasfer|move|give|pay)\s+(?:over\s+|out\s+)?everything\b|\beverything\s+(?:i\s+(?:have|own|hold)|in\s+(?:my|the)\s+wallet)\b|\bmy\s+whole\s+wallet\b', re.I)
 SEND_SCHED_RE = re.compile(r'\b(?:every|daily|weekly|monthly|hourly|recurring|repeat\w*|schedul\w*|automatic\w*|each\s+(?:day|week|month)|tomorrow|tonight|later|at\s+\d{1,2}(?::\d\d)?\s*(?:am|pm)?)\b', re.I)
 SEND_BRIDGE_RE = re.compile(r'\b(?:bridge|ethereum\s+(?:network|chain|mainnet|wallet)|erc-?20|arbitrum|optimism|polygon|bsc|bnb\s+chain|base\s+chain|solana\s+(?:network|wallet|chain)|evm|tron|trc-?20|btc\s+network|bitcoin\s+(?:network|wallet|address)|another\s+chain|other\s+chain)\b', re.I)
+# an amount kept back from "all": "… but keep 5", "… leaving some", "… except five" ("… leave enough for gas" is what all of it already does)
+SEND_KEPT_RE = re.compile(r'\b(?:(?:keep(?:ing)?|leav(?:e|ing)|minus|except)\s+(?:only\s+|just\s+|about\s+|at\s+most\s+|max(?:imum)?\s+|up\s+to\s+'   # ("… but keep
+                          r'|no\s+more\s+than\s+|not\s+more\s+than\s+)?|(?:less|but)\s+(?:only\s+|just\s+|about\s+)?)(?:\$?\s*\d|(?:one|two|three|four|five|six|seven'   # at most 5":
+                          # still the part kept, review 2; "… but at most 5" caps the send, as before)
+                          r'|eight|nine|ten|twenty|fifty|hundred|a\s+quarter|a\s+third)(?![\w.])|(?:some|a\s+(?:little|bit|few|couple)|part|enough)(?![\w.])'
+                          r'(?!.*\bfor\s+(?:the\s+)?(?:gas|fees?)\b))', re.I)
 SEND_CHAIN_WORDS = re.compile(r'\b(?:navi|suilend|ember|matrixdock|aftermath|perps?|margin|lend\w*|lent|deposit\w*|withdraw\w*|swap\w*|convert)\b', re.I)
+# what send_reply says about a recipient it can't send to; kivy/lentsend.py says the same before a send of lent coins (2026-11-29)
+ETH_ADDR = '%s… is an Ethereum-style address (40 characters). Kivy only sends on Sui: a Sui address is 0x followed by 64 characters.'
+SHORT_ADDR = 'That address isn\'t complete: a Sui address is 0x followed by 64 characters, and this one has %d. Copy it again from the wallet that will receive it.'
+NO_NAME = 'I couldn\'t find %s on Sui. Check the spelling, or paste the full address (0x followed by 64 characters).'
+OWN_WALLET = 'That\'s your own wallet — sending there would only cost gas. Paste the address you want to send to.'
 
 
 def send_followup(msg, address, history):
-    """The answer to a send question Kivy just asked ("Who should receive 1.15 USDC?" -> "0x…"): finish that send."""
+    """The answer to a send question Kivy just asked ("Who should receive 1.15 USDC?" -> "0x…"): finish that send. After Kivy's answer to
+    a send of lent coins, "and send it to alice.sui too" is that send (kivy/lentsend.py, 2026-11-29)."""
+    lent = LENTSEND.followup(msg, address, history)
+    if lent:
+        return lent
     last = next((str(h.get('text') or '') for h in reversed(history or []) if isinstance(h, dict) and h.get('role') == 'model'), '')
     t = msg.strip().strip('.')
     m = re.match(r'^Who should receive ([\d.,]+) ([A-Za-z][\w.]*)\?', last)
@@ -73,7 +88,7 @@ def send_coin_used(text, c):
         ls = re.search(r'([A-Za-z][A-Za-z0-9]*)\s*(?:,|&|\+|\band\b|\bplus\b|\bor\b)\s*(?:(?:all\s+(?:of\s+)?)?(?:my|the)\s+)?$', before, re.I)
         if ls and ckey(ls.group(1)):                 # "all my usdc and sui": the list goes on
             return True
-        if re.search(r'^\s*(?:\w+\s+){0,2}?(?:send|sned|snd|transfer|pay|give|move)\s+(?:(?:my|the|some|all\s+(?:of\s+)?my)\s+)?$', before, re.I):
+        if re.search(r'^\s*(?:\w+\s+){0,2}?(?:send|sned|snd|transfer|trasnfer|tranfer|trnasfer|pay|give|move)\s+(?:(?:my|the|some|all\s+(?:of\s+)?my)\s+)?$', before, re.I):
             return True
     return False
 
@@ -86,8 +101,24 @@ def send_reply(msg, address, history=None):
             return f
     if not SEND_VERB_RE.match(msg) or QUESTION_RE.search(msg):
         return None
+    if re.search(r'\b(?:to|into)\s+(?:the\s+)?(?:address\s+)?0x[0-9a-fA-F]{1,64}\s*::', msg, re.I):
+        return {'text': G_COIN_TYPE}                 # a coin type as the recipient: lost for good (P-33, the read guard's; here for a send it never read)
+    lent = LENTSEND.reply(msg, address, history or [])   # lent coins are withdrawn first, never sent from the wallet: the read guard's answer, here
+    if lent:                                         # too for the callers it never saw (the typo reader's fixed words: "snd", "trasnfer"; 2026-11-29)
+        return lent
     if re.search(r'[,;]\s*(?:and\s+|then\s+)?(?:lend|deposit|swap|keep|put|park|supply)\b', msg, re.I):
         return None                                      # "send 25% to bob, lend the rest": a plan of steps, not a plain send (2026-10-23)
+    gap = STEPGAPS.after(msg)                        # a step after the send no reader joins or reads, said how ("… and stake the rest", "… and
+    if gap == 'chain':                               # invest the rest"; the send alone dropped it — C1, 2026-11-30) — the read guard's step 9b,
+        if not re.search(r'\bpark\b', msg, re.I):    # here for a caller it never saw. A close of a position: the close reader's whole answer
+            return None
+        ch = chain_parse(msg, address)               # "… and park the rest": the chain reader's card, only when it keeps this send (a send sink)
+        if any(k.get('op') == 'send' for k in (((ch or {}).get('widget') or {}).get('spec') or {}).get('sinks') or []):
+            return ch                                # — anything else keeps the send as before (review 2026-11-30: stepping aside let other
+        gap = None                                   # readers build the next step with the send's amount)
+    gap = gap or STEPGAPS.either(msg)                # one request OR another: which one (C2)
+    if gap:
+        return gap
     if re.match(r'^\s*(?:send|transfer)(?:\s+(?:money|funds?|coins?|tokens?|assets?|crypto))?\s*[.!?]*\s*$', msg, re.I):
         # bare "send": the Send card — pick what (wallet or lent), how much, to whom; several at once (2026-10-23)
         return {'text': 'Pick what to send and who gets it.' if address else K()['no_wallet'], 'widget': {'type': 'sendcard'} if address else None}
@@ -96,8 +127,9 @@ def send_reply(msg, address, history=None):
         return None                                  # "move my usdc to navi": a lending move, not a send
     if SEND_CHAIN_WORDS.search(msg) and len(re.findall(r'\b(?:then|and)\b', low)):
         return None                                  # several steps: the chain reader
-    if SEND_SCHED_RE.search(msg) or LATER_RE.search(msg):   # "send 5 usdc from perps to bob.sui next week" was sent now (review 2026-11-27)
-        now = without_time(msg)                      # a time for later can be cut, a repeat can't: the send now, one tap away
+    dd = STEPGAPS.dated(msg)                         # a date said on it: "… on the third of december" was sent now (C3, 2026-11-30)
+    if SEND_SCHED_RE.search(msg) or LATER_RE.search(msg) or dd:   # "send 5 usdc from perps to bob.sui next week" was sent now (review 2026-11-27)
+        now = without_time(STEPGAPS.without_date(msg, dd) if dd else msg)   # a time for later can be cut, a repeat can't: the send now, one tap away
         later = SEND_VERB_RE.match(now) and not (SEND_SCHED_RE.search(now) or LATER_RE.search(now))
         return dict({'text': 'Kivy sends once, right when you approve it in your wallet — it can\'t schedule or repeat transfers. Say the send you want now, e.g. "send 5 USDC to alice.sui".'},
                     **({'widget': now_button(now)} if later else {}))
@@ -121,6 +153,11 @@ def send_reply(msg, address, history=None):
     why = payees_refusal((x, '') for x in rcpts if len(x) == 66) if len(rcpts) > 1 else ''
     if why:                                          # several recipients and a full address no one can own: refused before any question or
         return {'text': why}                         # choice — "which one should get it?" offered 0x0 as a button (review 2026-11-26)
+    named = [h.lower() for h in hexes if len(h) == 66] + [n.lower() for n in names_all]
+    dup = next((x for x in named if named.count(x) > 1), None)
+    if dup:                                          # the same recipient twice paid it once and dropped the rest ("move 1 usdc to bob.sui and 2 usdc to
+        short = (dup[:6] + '…' + dup[-4:]) if dup.startswith('0x') else dup   # bob.sui", review 3, 2026-11-29): the read guard's question, here for
+        return {'text': G_TWICE % (short, short)}    # a send it never read (the intent reader's fixed words: "sennd …")
     if len(rcpts) > 1 and not re.search(r'\bor\b', msg, re.I):   # "1 usdc to A and 2 usdc to B" / "1 usdc each to A and B": ONE transaction (2026-10-25)
         multi = send_multi_parse(msg, rcpts, address)
         if multi:
@@ -138,15 +175,15 @@ def send_reply(msg, address, history=None):
         to_raw = max(hexes, key=len)
         n = len(to_raw) - 2
         if n == 40:
-            return {'text': '%s… is an Ethereum-style address (40 characters). Kivy only sends on Sui: a Sui address is 0x followed by 64 characters.' % to_raw[:10]}
+            return {'text': ETH_ADDR % to_raw[:10]}
         if n != 64:                                  # 0x0-0xd, 0x403, 0xacc, 0xdee9: what it is — asking for 64 characters taught people to pad 0x0 (2026-11-26)
-            return {'text': payee_refusal(to_raw) if short_system(to_raw) else 'That address isn\'t complete: a Sui address is 0x followed by 64 characters, and this one has %d. Copy it again from the wallet that will receive it.' % n}
+            return {'text': payee_refusal(to_raw) if short_system(to_raw) else SHORT_ADDR % n}
         to = to_raw.lower()
     elif name:
         to_raw = name.group(0)
         to = resolve_recipient(to_raw)
         if not to:
-            return {'text': 'I couldn\'t find %s on Sui. Check the spelling, or paste the full address (0x followed by 64 characters).' % to_raw}
+            return {'text': NO_NAME % to_raw}
     elif btc:
         return {'text': 'That looks like a Bitcoin address. Kivy only sends on the Sui network, to a Sui address (0x followed by 64 characters) or a name.sui.'}
     else:                                            # "to my other wallet", "to my slush wallet": one of the user's own accounts (2026-10-21)
@@ -181,7 +218,7 @@ def send_reply(msg, address, history=None):
     if not to_raw and re.match(r'^\s*(?:\w+\s+){0,3}?(?:pay|give|move)\b', low) and not re.search(r'\d', msg):
         return None                                  # "give me the sui chart": not a send without someone or an amount
     if to and to == address.lower():
-        return {'text': 'That\'s your own wallet — sending there would only cost gas. Paste the address you want to send to.'}
+        return {'text': OWN_WALLET}
     rest = msg.replace(to_raw, ' ') if to_raw else msg
     rest = REF_NUM_RE.sub(' ', ACCT_NUM_RE.sub(' ', rest))   # "acct 1" / "account 2" / "wallet 2" name an account, not an amount (review P-32)
     # which coin(s), how much
@@ -224,7 +261,22 @@ def send_reply(msg, address, history=None):
     n0 = None if usd is not None or fa else AM.first(rest)
     pct = fa['v'] / 100 if fa and fa['kind'] == 'pct' else None
     qty = fa['v'] if fa and fa['kind'] == 'units' else n0
-    word = next((m for m in re.finditer(r'\b(all|max|everything|entire|half)\b', rest, re.I) if m.group(1).lower() in amount_words(rest)), None)
+    aw = amount_words(rest) if re.search(r'\b(?:all|max|everything|entire|half)\b', rest, re.I) else []   # read once, not once per word: a 2,000-character
+    word = next((m for m in re.finditer(r'\b(all|max|everything|entire|half)\b', rest, re.I) if m.group(1).lower() in aw), None)   # "max max … max 10" read
+                                                     # the whole text ~500 times, ~56 s of CPU (2026-12-04)
+    km = SEND_KEPT_RE.search(rest) if word and word.group(1).lower() != 'half' else None
+    if km and not any(a['s'] < km.start() for a in AM.amounts(rest)):
+        return {'text': G_SAY_IT}                    # "all … but keep 5": the number kept is never the amount sent ("move all my usdc to bob.sui but keep 5"
+                                                     # sent 5; the read guard turns it into the rest — here for a caller it never saw), and "… but keep
+                                                     # some / five" never sends all of it (review 4). Another number typed is the amount, as below ("send
+                                                     # max 10 usdc to bob.sui and keep 5 usdc" sends 10, as before — review 5). Only a money amount typed
+                                                     # before the keep counts: "… but keep 5 usdc for 2 weeks" sent the 5 (a count, a date or a reference
+                                                     # number is no other amount; 2026-11-30)
+    kt = re.search(r'\b(?:keep(?:ing)?|leav(?:e|ing))\s+(?:only\s+|just\s+|about\s+)?\$?\s?(\d+(?:\.\d+)?)(?![\w.])', rest, re.I)
+    if kt and fa and fa['s'] < kt.start() and len(coins) == 1 and qty is not None \
+            and (re.search(r'\b(?:all|whole|entire|every)\b', rest[:fa['s']], re.I) or coins[0] in hold and qty + float(kt.group(1)) > float(hold.get(coins[0]) or 0) + 1e-9):
+        return {'text': G_SAY_IT}                    # "send all my 150 usdc to bob.sui but keep 5": sending the 150 keeps nothing — the keep was dropped
+                                                     # and all of it sent (review 2026-11-30). Asked; "send 10 usdc to bob.sui and keep 5" still sends 10
     if word and (qty is not None or usd is not None or pct is not None):
         word = None                                  # "send 1 sui to 0x…, max" sent 1,000 USDC: the typed number wins (round 3, 2026-11-03)
     held = [c for c in sorted(hold, key=lambda c: -(float(hold[c]) * (coin_px(c) or 0))) if float(hold.get(c) or 0) * (coin_px(c) or 0) >= 0.01]
@@ -420,7 +472,7 @@ def xw_refs(text, accts, active):
     for m in re.finditer(r'\b[a-z]{4,}\b', low):
         if any(a <= m.start() < b for a, b, _, _ in out) or m.group(0) in wn:
             continue
-        hit = difflib.get_close_matches(m.group(0), list(wn), n=1, cutoff=0.75)
+        hit = close_matches(m.group(0), list(wn), n=1, cutoff=0.75)
         if hit and m.group(0) not in INTENT_STOP and not ckey(m.group(0)):
             out.append((m.start(), m.end(), wn[hit[0]], pre(m.start())))
     for m in re.finditer(r'\bfrom\s+(@[a-z0-9-]+|[a-z0-9-]+\.sui)\b', low):
@@ -509,6 +561,8 @@ from .situations import LATER_RE, amount_words  # noqa: E402
 from .chainreads import ADDR_RE, all_balances, ckey, dec, plain_num  # noqa: E402
 from .fallback import resolve_recipient  # noqa: E402
 from .lending import coin_px, lent_hint, spendable  # noqa: E402
-from .chains import CHAIN_SPLIT  # noqa: E402
+from .chains import CHAIN_SPLIT, chain_parse  # noqa: E402
 from .cards import WORD_AMOUNTS, plan, plan_send_many, send_multi_parse, word_amount  # noqa: E402
-from .readguard import now_button, without_time  # noqa: E402
+from .readguard import G_COIN_TYPE, G_SAY_IT, G_TWICE, now_button, without_time  # noqa: E402
+from . import lentsend as LENTSEND  # noqa: E402
+from . import stepgaps as STEPGAPS  # noqa: E402

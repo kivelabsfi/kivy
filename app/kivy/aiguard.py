@@ -6,11 +6,17 @@ wordings refuses honest orders, so there is none about "it", swaps or approvals)
    the model: plan_lend lent WALLET usdc, and with none there its card swapped SUI into it. The model is told to show the choice
    (show_card perps_to_lending: perps or wallet). Not after a withdrawal from perps that was just signed: that money is in the wallet.
 2. No lending / swap tool is forced on such a message (perps_place).
-3. A send they want from perps (perpsend.ai_error): no WALLET plan_send; they are told how to say it (one approval).
+3. A send they want from perps (perpsend.ai_error): no WALLET plan_send; they are told how to say it (one approval). The same for a send
+   that takes lent coins (lentsend.ai_error, 2026-11-29: "move 0.1 usdc from navi to bob.sui").
 4. A promise without a card (last_look): the 2026-10-21 texts (AI_FAKE_PLAN), and an answer that is nothing but "I'll set that up now.".
+5. The same person named twice (2026-11-29, review 3): no plan_send of one of the amounts ("mvoe 1 usdc to bob.sui and 2 usdc to bob.sui"
+   reached the model: a typo the readers left alone); they are asked, as the read guard asks. Nor a plan_send of the number they said to
+   keep ("forward all my usdc to bob.sui but keep 5": the 5 was typed, so the amount check let it through — review 4), nor of "all" there
+   or of a number they never typed (the amount check lets the whole balance through as "all": review 5). An amount kept of another coin
+   is no part of the send ("all my usdc … and keep 1 sui for gas": all the USDC — review 6).
 """
 # How it runs: imported by site/server.py (_ai_reply's tool gate, ai_reply); nothing here runs on its own. Pure text work: no chain
-# reads, no server state. Test: tests/test_wronganswers_20261125.py (faked brain).
+# reads, no server state (lentsend reads coin names only). Tests: tests/test_wronganswers_20261125.py, tests/test_movesend_20261129.py (faked brain).
 import re
 from . import perpsend as PERPSEND
 from . import perpslend as PERPSLEND
@@ -45,12 +51,50 @@ PERPS_ERR = '(private: the instruction Kivy gives its AI here is not published)'
 NO_CHOICE = '(private: the instruction Kivy gives its AI here is not published)'
 
 
+TWICE_ERR = '(private: the instruction Kivy gives its AI here is not published)'
+KEPT_ERR = '(private: the instruction Kivy gives its AI here is not published)'
+# "all … but keep 5 / leaving some" (a name's dot is no sentence end: "… to bob.sui but keep 5"); "leave enough for gas" is what all of it does
+_KEPT_RE = re.compile(r'\b(?:all|everything|whole|entire)\b(?:[^.!?]|\.(?=\w))*?\b(?:keep(?:ing)?|leav(?:e|ing)|less|minus|except|but)\s+(?:only\s+|just\s+|about\s+)?'
+                      r'(?:\$?\s*(\d+(?:\.\d+)?)|(?:one|two|three|four|five|six|seven|eight|nine|ten|twenty|fifty|hundred|a\s+quarter|a\s+third)(?![\w.])'
+                      r'|(?:some|a\s+(?:little|bit|few|couple)|part|enough)(?![\w.])(?!.*\bfor\s+(?:the\s+)?(?:gas|fees?)\b))', re.I)
+KEPT_ASK = '(private: the instruction Kivy gives its AI here is not published)'
+KEPT_ALL = '(private: the instruction Kivy gives its AI here is not published)'
+
+
 def plan_error(name, a, msg, coin_of, names=(), signed=False, history=None):
     """Why the model may not build this plan (its error text), or None: perps USDC is what they want lent, and nothing else."""
     c, t = coin_of(str(a.get('from_asset') or a.get('asset') or '')), coin_of(str(a.get('to_asset') or ''))
+    if name == 'plan_send':
+        from .readguard import G_RCPT_RE             # (read when called, as lentsend below)
+        rcs = [x.lower() for x in G_RCPT_RE.findall(str(msg or ''))]
+        dup = next((x for x in rcs if rcs.count(x) > 1), None)
+        if dup:                                       # the same person twice: one amount sent, the other dropped (5.)
+            return TWICE_ERR % dup
+        km = _KEPT_RE.search(str(msg or ''))
+        kc = coin_of(re.match(r'\s*(?:of\s+(?:my\s+|the\s+)?)?([A-Za-z][A-Za-z0-9]{1,9})?', str(msg)[km.end():]).group(1) or '') if km else None
+        if km and kc and c and kc != c:               # the amount kept is of another coin: "transfer all my usdc to bob.sui and keep 1 sui for gas"
+            km = None                                 # sends all the USDC (review 6: its plan_send was refused, the 1 said to be sent too)
+        if km and not km.group(1):                    # "… but keep some": all of it, or a guess, sent (5.)
+            return KEPT_ASK
+        amt = str(a.get('amount') or '').replace('$', '').strip().lower()
+        other = [x for x in re.findall(r'\d+(?:\.\d+)?', re.sub(r'0x[0-9a-fA-F]+|\S+\.sui\b|@\S+', ' ', str(msg or ''))) if km and x != km.group(1)]
+        if km and (amt in ('all', 'max', 'maximum', 'everything', 'whole', 'entire', 'full')
+                   or re.fullmatch(r'\d+(?:\.\d+)?', amt) and float(amt) != float(km.group(1)) and not any(float(x) == float(amt) for x in other)):
+            return KEPT_ALL % (km.group(1), km.group(1))   # "forward all my usdc to bob.sui but keep 5" + plan_send('all') or of the whole balance (a number
+                                                           # they never typed: the amount check passes it as "all") sent the 5 too (review 5)
+        try:
+            kept = km and abs(float(str(a.get('amount')).replace('$', '').strip()) - float(km.group(1))) < 1e-9
+        except (TypeError, ValueError):
+            kept = False
+        if kept:                                      # the number they said to keep, sent (5.)
+            return KEPT_ERR % (km.group(1), km.group(1))
     sent = PERPSEND.ai_error(name, c, msg, signed, history)   # a send they want from perps: no wallet send (2026-11-26)
     if sent:
         return sent
+    from . import lentsend as LENTSEND               # (read when called: lentsend reads the reader modules, which load after this one)
+    lent = LENTSEND.ai_error(name, msg, history)     # a send that takes lent coins: no wallet send either (2026-11-29)
+    if lent:
+        return lent
     if signed or name not in ('plan_lend', 'plan_withdraw', 'plan_swap') or 'USDC' not in (c, t) or not PERPSLEND.wants(msg) or not PERPSLEND.one_job(msg):
         return None
     return PERPS_ERR if PERPSLEND.card(msg, names) else PERPS_ASK

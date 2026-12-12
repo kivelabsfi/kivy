@@ -23,7 +23,10 @@ NAME_TTL, NONE_TTL, NAMES_MAX = 60, 10, 2000
 _NAMES = {}
 _LOCK = threading.Lock()
 _SCOPE = threading.local()
-_TYPED_RE = re.compile(r'[\w.-]*@[\w.-]+|[\w-]+(?:\.[\w-]+)*\.sui\b', re.I)   # a name as typed, WHOLE: "pay@me" (pay.me.sui) is not @me, "@pay.me" not @pay
+# a name as typed, WHOLE: "pay@me" (pay.me.sui) is not @me, "@pay.me" not @pay. Each part starts only where its run of name characters
+# starts (or at the "@"): a start inside the run finds nothing its run's start did not, and the history's 20 turns of 1,200 glued
+# characters were re-walked from every character (~0.7 s of CPU per message, 2026-12-04). The names found are the same.
+_TYPED_RE = re.compile(r'(?:(?<![\w.-])[\w.-]++)?@[\w.-]+|(?<![\w-])(?<![\w-]\.)[\w-]++(?:\.[\w-]++)*\.sui\b', re.I)
 
 
 def _core(name):

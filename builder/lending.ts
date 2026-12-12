@@ -54,8 +54,10 @@ export async function depositCoin(tx: Transaction, m: Market, C: Coin, coin: any
 
 // keep: withdraw into the transaction (for withdraw-then-swap) instead of sending the coin to the wallet
 // GET /build — plain lend (deposit) or withdraw of one coin on one market. Caller: server.py /api/tx/lend (lend_cli).
-// Also the withdrawal step inside withdrawswap, compose and sendmany (keep / into).
-export async function build(addr: string, key: string, action: string, amountArg: string, sym = 'USDC', keep?: any[], into?: Transaction) {
+// Also the withdrawal step inside withdrawswap, compose and sendmany (keep / into). opts.feeOk: a NAVI vault may pay from a market
+// with a penalty (compose fee_ok, 2026-12-08); the answer then carries `fee` ({pct, amount}). opts.several: one of several
+// withdrawals in one transaction (compose's source + `more`).
+export async function build(addr: string, key: string, action: string, amountArg: string, sym = 'USDC', keep?: any[], into?: Transaction, opts: { feeOk?: boolean; several?: boolean } = {}) {
   const m = byKey(key);
   const C = await coinOf(key, sym);
   const tb = (x: number) => BigInt(Math.round(x * 10 ** C.dec)), fb = (x: any) => Number(x) / 10 ** C.dec;
@@ -65,11 +67,12 @@ export async function build(addr: string, key: string, action: string, amountArg
   let amount = Number(amountArg);
   const all = amountArg === 'all';
   if (action === 'deposit' && !(amount > 0)) throw new Error('Enter an amount to lend');
-  const L: LendStep = { addr, m, C, tx, tb, fb, give, amount, all, action, keep };
+  const L: LendStep = { addr, m, C, tx, tb, fb, give, amount, all, action, keep, feeOk: opts.feeOk === true, several: opts.several === true };
   if (m.protocol === 'suilend') amount = await suilendLend(L);
   else if (m.kind === 'lending') amount = await naviLend(L);
   else amount = await vaultLend(L);
-  if (keep) return { tx, amount, C };                 // withdraw-then-swap goes on from here
+  const fee = L.fee ? { fee: L.fee } : {};
+  if (keep) return { tx, amount, C, ...fee };         // withdraw-then-swap goes on from here
   let size = 0;
   try { size = await simulate(tx); }                 // never hand the user a transaction that would fail
   catch (e: any) {
@@ -77,7 +80,7 @@ export async function build(addr: string, key: string, action: string, amountArg
       throw new Error(`Your ${m.name} account also holds coins whose price isn't fresh on chain right now — try again in a minute, or withdraw in the Suilend app.`);
     throw e;
   }
-  return { ok: true, market: key, action, amount, coin: C.sym, coin_type: C.type, decimals: C.dec, tx: await tx.toJSON({ client: grpc as any }), bytes: size };
+  return { ok: true, market: key, action, amount, ...fee, coin: C.sym, coin_type: C.type, decimals: C.dec, tx: await tx.toJSON({ client: grpc as any }), bytes: size };
 }
 
 // ══════════════════════════════════════════════════════════════════════════════════════════════════════════════

@@ -18,7 +18,7 @@ from . import perpacct as PERPACCT
 from . import perpwords as PERPWORDS
 from .config import K, SPOT_NAME, disp, ui_cap
 from .patterns import (
-    ADDR_NAME_RE, MKT_SPACE_RE, NAME_SPAN_RE, PERP_DEP_RE, PERP_RE, PERP_WD_RE, TICKER_WORD_RE, TRADE_LEV_RE, TRADE_PX_RE, TRADE_SIZE_RE,
+    ADDR_NAME_RE, MKT_SPACE_RE, NAME_SPAN, NAME_SPAN_RE, PERP_DEP_RE, PERP_RE, PERP_WD_RE, TICKER_WORD_RE, TRADE_LEV_RE, TRADE_PX_RE, TRADE_SIZE_RE,
     _PERP)
 from .upstream import lend_cli
 
@@ -460,7 +460,9 @@ def parse_trade(msg):
         return None
     t = re.sub(r'(?<=\d),(?=\d{3}\b)', '', t)          # "80,000" -> "80000"
     # a liquidation price the user wants ("liquidate me at 70000", "liq price 70k"): read, then hidden from the price reader (2026-10-23)
-    t = re.sub(r'(\d+(?:\.\d+)?)k\b', lambda m: num_plain(float(m.group(1)) * 1000), t)
+    # (?<!\d) here and in the two "… times" / "×" rewrites below: a number from its first digit only, the same matches (a long run of digits
+    # was re-walked from every digit: ~0.1 s a call at 2,000 characters, 2026-12-04)
+    t = re.sub(r'(?<!\d)(\d+(?:\.\d+)?)k\b', lambda m: num_plain(float(m.group(1)) * 1000), t)
     lq = re.search(r'\b(?:get\s+)?liq(?:uidat(?:e|ed|ion))?(?:\s+(?:me|price|level|point))?(?:\s+(?:at|of|@|=|:|is|to\s+be|should\s+be|around|near))?\s*\$?\s*(\d+(?:\.\d+)?)', t)
     liq = float(lq.group(1)) if lq else 0
     if lq:
@@ -468,10 +470,10 @@ def parse_trade(msg):
     # "x3", "×3", "3×", "times 3", "$10x3": leverage too — "long eth $10 x3" was a $1 order at 1x, "…$10 times 3" $1 at 10x (QA 2026-11-17, RDR-V7)
     t = re.sub(r'(\$\s*\d+(?:\.\d+)?)\s*[x\u00d7](\d+(?:\.\d+)?)\b', r'\1 \2x', t)
     t = re.sub(r'(?<![\w.$])(?:[x\u00d7]|times)\s?(\d+(?:\.\d+)?)\b(?!\$|\s*(?:x\b|usdc?\b|dollars?\b|%))', r'\1x', t)
-    t = re.sub(r'(\d+(?:\.\d+)?)\s*\u00d7', r'\1x', t)
+    t = re.sub(r'(?<!\d)(\d+(?:\.\d+)?)\s*\u00d7', r'\1x', t)
     for wn, n in (('two', 2), ('three', 3), ('five', 5), ('ten', 10), ('twenty', 20), ('twenty-five', 25), ('fifty', 50)):
         t = re.sub(r'\b%s\s+times\b' % wn, ' %dx' % n, t)
-    t = re.sub(r'(\d+(?:\.\d+)?)\s+times\b', r'\1x', t)
+    t = re.sub(r'(?<!\d)(\d+(?:\.\d+)?)\s+times\b', r'\1x', t)
     lev = TRADE_LEV_RE.search(t)
     pxw = re.search(r'(?:\blimit\s+(?:order\s+)?(?:price\s+(?:of\s+)?|at\s+|@\s*)|\bentry\s+(?:at\s+|price\s+(?:of\s+)?)?|\b(?:limit|short|long|sell|buy)\b[^$\d]{0,25}\bat\s+(?=\$))\$?\s*(\d+(?:\.\d+)?)(?!\s*x\b)', t)
     mg = re.search(r'(?:\b(?:with|using)\s+\$?\s*(\d+(?:\.\d+)?)\s*(?:usdc|usd|\$)?\s*(?:of\s+)?(?:margin|collateral)\b|\b(\d+(?:\.\d+)?)\s*(?:usdc|usd|\$)?\s+(?:margin|collateral)\b)', t)
@@ -570,12 +572,20 @@ def _whole(pat, msg):
 
 def loose_amount(msg, into=False):
     """The amount a loose perps request carries into "withdraw X from perps" / "deposit X to perps" (into=True) (widget_reply_raw): a
-    number, a share or all / max / half / everything as typed (as before), "all" for other words that mean the whole amount, else ''
+    number, a share or all / max / half / everything as typed (as before; a share in words as its percent: "a quarter" -> "25%",
+    2026-11-30), "all" for other words that mean the whole amount, else ''
     (the slider starts at 0). "move everything to perps account #N" started at 0 once its account words were cut: only all / max /
     half were read (2026-11-27). A request that names a recipient is not a plain move: only what was read before."""
     am = AM.first_or_word(msg, ('all', 'max', 'half') if into else ('all', 'max', 'half', 'everything'))   # never a count, a date or an account number
-    if am or AM.unread(msg) or AM.share_word(msg) is not None or AM.frac(msg) is not None or re.search(AM.RCPT, msg, re.I):
-        return am or ''                               # "most of my money", "a third of it": not all of it
+    sh = AM.share_word(msg) if AM.share_word(msg) is not None else AM.frac(msg)
+    vague = AM.unread(msg)                           # (a word the readers can't read; a share word they do read is no such word: "a fifth")
+    vague = None if vague and AM.share_word(vague) is not None else vague
+    of_coin = re.search(r'(?i)\bof\s{1,3}(?:(?:my|the|our)\s{1,3})?(?:(?:perps?|free|spare)\s{1,3})?(?:usdc|margin|collateral)\b', msg)   # ("a third of my
+    if not am and sh is not None and 0 < sh < 1 and of_coin and not (vague or AM.share_of_share(msg) or AM.RCPT_ALL_RE.search(msg)):   # money" is vague)
+        return '%s%%' % ('%.4f' % (sh * 100)).rstrip('0').rstrip('.')   # "deposit a quarter of my usdc into perps": the slider at that share (it
+                                                      # started empty; "max a quarter" too — the send reader gaps, part A, 2026-11-30)
+    if am or AM.unread(msg) or sh is not None or AM.RCPT_ALL_RE.search(msg):
+        return am or ''                               # "most of my money": not all of it
     if into:                                          # (the casual verbs are "deposit … into perps" by now: "to earn" is read here)
         return 'all' if _whole(_WHOLE_IN, msg) and _INTO_PERPS.search(msg) and not _EARN.search(msg) else ''
     return 'all' if _whole(_WHOLE_RE, msg) else ''
@@ -713,7 +723,7 @@ _STEP_VERBS = (r'(?:lend|send|deposit|withdraw|redeem|claim|park|pull|buy|sell|c
 # a step said with its -ing form, said as a request when it becomes the next step ("lending the usdc on navi" -> "lend the usdc on navi")
 _GERUND = {'swapping': 'swap', 'giving': 'give', 'tipping': 'tip', 'staking': 'stake', 'unstaking': 'unstake', 'moving': 'move', 'putting': 'put',
            'supplying': 'supply', 'exchanging': 'exchange', 'cashing': 'cash'}
-_STEP_AT = r'(?=(?:%s)\b|%s)' % (_STEP_VERBS, NAME_SPAN_RE.pattern)
+_STEP_AT = r'(?=(?:%s)\b|%s)' % (_STEP_VERBS, NAME_SPAN)
 CLOSE_KEEP_END = re.compile(r"\s*(?:[;.!?](?=\s|$)|\s[-–—]\s|,?\s*(?:\band\s+)?(?:then|after\s+that|afterwards)\b|,?\s*\band\b(?=\s+(?:%s)\b)|,(?=\s*(?:%s)\b)"
                             r"|[\s,]*(?:(?:\b(?:and|plus|next|later|also|as\s+well\s+as|(?:along|together)\s+with|while|so(?:\s+that)?(?:\s+(?:i|we|you)\s+(?:can|could|may))?)\b|[&+])[\s,]*)?(?<![\w.@-])%s)\s*"
                             % (_KEEP_VERBS, _KEEP_VERBS, _STEP_AT), re.I)
@@ -762,7 +772,7 @@ def _no_names(text):
 def _as_request(step):
     """A step said with its -ing form or as "<name> gets …", said as a request when it becomes a close's next step ("lending the usdc on
     navi" -> "lend the usdc on navi", "bob.sui gets 5 usdc" -> "send 5 usdc to bob.sui"); any other step as it is."""
-    g = re.match(r'(?i)(?P<n>%s)\s+(?:gets|receives|should\s+get|can\s+have)\s+(?P<a>\S.*)$' % NAME_SPAN_RE.pattern, step or '')
+    g = re.match(r'(?i)(?P<n>%s)\s+(?:gets|receives|should\s+get|can\s+have)\s+(?P<a>\S.*)$' % NAME_SPAN, step or '')
     if g:                                            # "bob.sui gets 5 usdc" -> "send 5 usdc to bob.sui": words the send reader reads
         return 'send %s to %s' % (g.group('a').strip(), g.group('n'))
     m = re.match(r'(?i)\w+ing\b', step or '')
@@ -897,7 +907,7 @@ def close_keep(msg):
             continue                                 # "but do it quickly", "i'm not sure": nothing kept here
         sd = close_sides(pre)
         ke = CLOSE_KEEP_END.search(msg, end)         # the step said after the kept markets ("… & send it to alice.sui"): its own part
-        cut = (ke.start(), ke.end()) if ke and re.match(r'(?i)(?:%s)\b|%s' % (_STEP_VERBS, NAME_SPAN_RE.pattern), msg[ke.end():]) else None
+        cut = (ke.start(), ke.end()) if ke and re.match(r'(?i)(?:%s)\b|%s' % (_STEP_VERBS, NAME_SPAN), msg[ke.end():]) else None
         return {'pre': pre, 'named': named, 'side': sd.get('', ''), 'sides': sd, 'keep': strong or (not named and bool(CLOSE_ALL_RE.search(pre))),
                 'kept': (kept - named) if kept else kept, 'seen': _seen(kt), 'amb': _kept_amb(kt, end),
                 'cut': cut}

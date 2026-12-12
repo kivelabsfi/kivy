@@ -136,7 +136,7 @@ def _pclause(c):
     elif re.search(r'(?i)\b(?:keep|leave|stays?|hold)\b', t):
         d['dest'] = ('keep', None)
     elif re.search(r'(?i)\b(?:send|transfer|give|pay)\b|\.sui\b|@\w', c):
-        nm = re.search(_CRCPT, c, re.I)
+        nm = AM.RCPT_ALL_RE.search(c)
         d['dest'] = ('name', nm.group(0) if nm else None)   # a send to a name: resolved by pieces_parse (it went to the plain reader, which sent the wrong coin, C5)
     return d
 
@@ -444,6 +444,6 @@ from .readguard import _gnum  # noqa: E402
 from .chainreads import ADDR_RE, ckey, coin_icon, dec  # noqa: E402
 from .fallback import resolve_recipient  # noqa: E402
 from .lending import LEND_MKTS, coin_px, lend_rows_for, lend_token  # noqa: E402
-from .chains import CHAIN_PERPS, MKT_EXACT, _CRCPT, chain_market, chain_parse, fam_pick  # noqa: E402
+from .chains import CHAIN_PERPS, MKT_EXACT, chain_market, chain_parse, fam_pick  # noqa: E402
 from .txreads import rev_fee_pct, rev_lend_pct, slip_for, swap_quote  # noqa: E402
 from .sends import XW  # noqa: E402

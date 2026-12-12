@@ -229,6 +229,70 @@ def route_body(body):
     return body
 
 
+def _ntype(t):
+    """a coin type with its address written in full ('0x2::sui::SUI' == '0x00…02::sui::SUI')"""
+    p = str(t or '').split('::')
+    try:
+        p[0] = '0x' + format(int(p[0], 16), '064x')
+    except ValueError:
+        p[0] = p[0].lower()
+    return '::'.join(p)
+
+
+def _route_out(route):
+    try:
+        return int(str(((route or {}).get('coinOut') or {}).get('amount') or '0').rstrip('n'))
+    except ValueError:
+        return 0
+
+
+# Pools with a DAO fee mid-route (2026-12-03, the owner's plan stopped by check 1: "another address (0x16838e02…) would receive 389808
+# units of SUI"). An Aftermath pool with a DAO fee pays a share of the coin ENTERING it to its owner's address; mid-route that coin
+# is one the plan pays no one (SUI on USDsui -> SUI -> USDC), so check 1 refuses the card. The builder does the same for every
+# other build (routers.ts daoMidHops / daoFreeOk); the plain swap card asks Aftermath itself, here.
+def dao_mid_hops(route, coin_in):
+    """DAO-fee hops of an Aftermath route whose fee is paid in a middle coin (not the coin put in)."""
+    n = 0
+    for r in (route or {}).get('routes') or []:
+        for p in (r or {}).get('paths') or []:
+            md = (((p or {}).get('poolMetadata') or {}).get('tbData') or {})
+            if md.get('dao_fee_pool') is True and _ntype(((p or {}).get('coinIn') or {}).get('type')) != _ntype(coin_in):
+                n += 1
+    return n
+
+
+def dao_sui_hops(route, coin_in):
+    """Of those hops, the ones that pay their fee in SUI. Check 1 always counts SUI as a coin the plan moves (the network fee comes
+    out of it), so such a fee to another address meets its 1% rule, measured against the small gas allowance, and the card is
+    refused (2026-12-04: 3 DEEP -> USDC went 100% through a pool charging 3%). swap_tx has the Cetus backup build it instead
+    (builder.ts routeQuote does the same for every other build)."""
+    sui = _ntype('0x2::sui::SUI')
+    n = 0
+    for r in (route or {}).get('routes') or []:
+        for p in (r or {}).get('paths') or []:
+            md = (((p or {}).get('poolMetadata') or {}).get('tbData') or {})
+            cin = _ntype(((p or {}).get('coinIn') or {}).get('type'))
+            if md.get('dao_fee_pool') is True and cin == sui and cin != _ntype(coin_in):
+                n += 1
+    return n
+
+
+def avoid_dao(route, body, post):
+    """The route to build: `route`, or — when it has a DAO fee mid-route — the route without Aftermath's pools, if that one is
+    for the same coins, has none itself and gives >= 99.7% of the first one's output. post(path, body) -> the router's answer."""
+    if not dao_mid_hops(route, body['coinInType']):
+        return route
+    try:
+        r2 = json.loads(post('trade-route', dict(body, protocolBlacklist=list(body.get('protocolBlacklist') or []) + ['Aftermath'])))
+    except Exception:
+        r2 = None
+    use = (isinstance(r2, dict) and _ntype((r2.get('coinIn') or {}).get('type')) == _ntype(body['coinInType'])
+           and _ntype((r2.get('coinOut') or {}).get('type')) == _ntype(body['coinOutType'])
+           and not dao_mid_hops(r2, body['coinInType']) and _route_out(r2) > 0 and _route_out(r2) * 1000 >= _route_out(route) * 997)
+    print('kivy swap: DAO-fee pool mid-route -> %s' % ('used the route without Aftermath pools' if use else 'kept it (no route without one within 0.3%)'), flush=True)
+    return r2 if use else route
+
+
 # Called by POST /api/tx/swap: Aftermath trade-route + v1/transactions/trade (a tx kind the browser completes), then builder.ts
 # /swapcheck runs it; a failing route is rebuilt by /swapalt (Cetus).
 def swap_tx(addr, a, b, amt, min_out=0):
@@ -240,18 +304,22 @@ def swap_tx(addr, a, b, amt, min_out=0):
                                      headers={'Content-Type': 'application/json', 'User-Agent': 'kivy'})
         return urllib.request.urlopen(req, timeout=30).read().decode()
     body = route_body({'coinInType': ca['type'], 'coinOutType': cb['type'], 'coinInAmount': base})
-    route = json.loads(post('trade-route', body))
+    route = avoid_dao(json.loads(post('trade-route', body)), body, post)   # a DAO fee mid-route: the route without it (above)
     slip = slip_for(a, b)
     out = int(str(route['coinOut']['amount']).rstrip('n')) / 10 ** int(cb['decimals'])
     if min_out and out > 0 and out * (1 - slip) < min_out <= out:   # the chain itself must enforce the minimum the user approved (user-harm #10, H30)
         slip = max(0.0001, 1 - min_out / out)
     # v1 endpoint: returns the transaction *kind*; the browser adds sender + gas. The old unversioned
     # 'transactions/trade' fails when the input coin sits in an address balance (gasless USDC lands there).
-    try:
-        kind = json.loads(post('v1/transactions/trade', {'walletAddress': addr, 'completeRoute': route, 'slippage': slip}))['txKind']
-    except urllib.error.HTTPError as exc:            # Aftermath's own test run aborted (often: the price moved and the approved minimum
-        print('kivy swap: Aftermath refused to build (%s), trying Cetus' % str(exc)[:120], flush=True)   # is tight) -> backups (2026-10-29)
+    if dao_sui_hops(route, body['coinInType']):      # a kept DAO fee paid in SUI: check 1 would refuse it, so Cetus builds it (above)
+        print('kivy swap: DAO fee paid in SUI mid-route kept -> the Cetus backup builds it', flush=True)
         kind = None
+    else:
+        try:
+            kind = json.loads(post('v1/transactions/trade', {'walletAddress': addr, 'completeRoute': route, 'slippage': slip}))['txKind']
+        except urllib.error.HTTPError as exc:            # Aftermath's own test run aborted (often: the price moved and the approved minimum
+            print('kivy swap: Aftermath refused to build (%s), trying Cetus' % str(exc)[:120], flush=True)   # is tight) -> backups (2026-10-29)
+            kind = None
     res = {'tx_kind': kind, 'expected_out': out, 'min_out': out * (1 - slip), 'coin_out': b, 'fee_pct': rev_fee_pct(), 'router': 'Aftermath'}
     # the transaction is run here first; when Aftermath's route fails in that run, the same swap is built with Cetus
     # (same coins, amount and slippage; its programs are on the allowlist). Bluefin 7k dropped 2026-11-04 ("only aftermath and cetus")
@@ -324,9 +392,13 @@ def swap_quote(a, b, amt):
     ca, cb = cinfo(a), cinfo(b)
     base = str(base_units(amt, ca['decimals'])) + 'n'
     body = route_body({'coinInType': ca['type'], 'coinOutType': cb['type'], 'coinInAmount': base})
-    req = urllib.request.Request('https://aftermath.finance/api/router/trade-route', data=json.dumps(body).encode(),
-        headers={'Content-Type': 'application/json', 'User-Agent': 'kivy'})
-    route = json.loads(urllib.request.urlopen(req, timeout=20).read().decode())
+    def post(p, b2):
+        req = urllib.request.Request('https://aftermath.finance/api/router/' + p, data=json.dumps(b2).encode(),
+            headers={'Content-Type': 'application/json', 'User-Agent': 'kivy'})
+        return urllib.request.urlopen(req, timeout=20).read().decode()
+    # the same route choice as swap_tx (a DAO fee mid-route: the route without it), so the card's numbers are the ones built —
+    # a quote above the build would answer every approval with "the price moved" (409)
+    route = avoid_dao(json.loads(post('trade-route', body)), body, post)
     out = int(str(route['coinOut']['amount']).rstrip('n')) / 10 ** int(cb['decimals'])
     slip = slip_for(a, b)
     px = dict(prices())

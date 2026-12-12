@@ -36,6 +36,12 @@ Round 3 (fix package 1 of the QA audit 2026-11-17, "Card = what you meant"):
   repeated(text)           "3 times", "twice", "3 payments of 10": one card is one transaction -> asked.
   modified(text)           "half of 10 usdc", "10 usdc less 2 / plus 2 / minus fees" -> which amount? (the 10 was sent).
   lone_step(...)           a start from several markets counts all of them ("100 from navi and 50 from suilend" = 150).
+
+Round 4 (the send reader gaps, 2026-11-30):
+  uncap(text)              run by post(): "send max a quarter of my usdc" = "send a quarter of my usdc", "swap max 10 usdc" = "swap 10 usdc" (max /
+                           maximum / a max of / at most / up to / no more than before the request's amount): one-step readers took "max" for ALL.
+  share_span(text)         also "the third of my usdc" (a date — "on the third", "the third of december" — stays a date).
+  share_of_share(text)     "a quarter of half my usdc" -> asked (modified(), the chain reader's unread_ask): every reader read one of the two.
 """
 # How it runs: imported at the top of the reader modules of site/kivy/ (hygiene, readguard, sends, cards, chains, pieces,
 # fallback; since round 2 also situations, lending, intent, perpwords, wordings) and by server.py (the AI gates). Pure text work, no state, no network. Imports: stdlib and the leaf module config only; the coin words, action
@@ -44,11 +50,19 @@ Round 3 (fix package 1 of the QA audit 2026-11-17, "Card = what you meant"):
 import re
 import unicodedata
 from .config import disp
+from .runstart import after_dash
+from .tails import ends_at
 
 NUM = r'\d+(?:\.\d+)?'                               # a number as the readers see it after tidy_amounts
 HEX_ADDR = r'0x[0-9a-fA-F]{64}(?![0-9a-fA-F])'       # a Sui address: exactly 64 characters, never the start of a longer one
 SUI_NAME = r'@?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.sui\b|@[a-z0-9-]{2,}'
 RCPT = HEX_ADDR + '|' + SUI_NAME                     # who a send goes to, in every multi-step and multi-send reader
+# RCPT to find EVERY recipient (findall, sub): the same matches, a name tried only where its run of name characters starts, or right
+# after a whole address ("0x…64…-bob.sui": the address ends inside the run). A start inside "1111…" or "a-a-a-…" finds nothing the run's
+# start did not; 2,000 such characters were re-walked from each one of them (2026-12-04).
+_RCPT_AT = r'(?:@|(?<![a-z0-9-])(?<![a-z0-9-]\.)|(?<=0x[0-9a-f]{64})|(?<=0x[0-9a-f]{64}\.))'
+RCPT_ALL = HEX_ADDR + '|' + _RCPT_AT + r'[a-z0-9-]++(?:\.[a-z0-9-]++)*\.sui\b|@[a-z0-9-]{2,}'   # ++: a "." must follow
+RCPT_ALL_RE = re.compile(RCPT_ALL, re.I)
 _WORD = r'[A-Za-z][A-Za-z0-9]{1,9}'
 _THIN = ' \u00a0\u2007\u2009\u202f'                  # a space, no-break, figure, thin and narrow no-break space
 _THOU_RE = re.compile(r'(?<![\w.,/:#$-])(\$?)([1-9]\d{0,2})((?:[%s\'\u2019]\d{3})+)(?!\d|x\b)' % _THIN)   # "$10 100x" is $10 at 100x
@@ -121,7 +135,87 @@ def post(text):
         return _plain(round(int(m.group(1)) / int(m.group(2)), 9)) + (' ' if glued else '') if _coin(m.group(3)) else m.group(0)
     def coin_first(m):                                # round 2: "lend usdc 5 on navi" = "lend 5 usdc on navi" (the amount was dropped)
         return '%s%s%s %s' % (m.group(1), m.group(2), m.group(4), m.group(3)) if _coin(m.group(3)) else m.group(0)
-    return _COIN_FIRST_RE.sub(coin_first, _FRAC_COIN_RE.sub(units, _FRAC_OF_RE.sub(share, str(text or ''))))
+    return uncap(_COIN_FIRST_RE.sub(coin_first, _FRAC_COIN_RE.sub(units, _FRAC_OF_RE.sub(share, str(text or '')))))
+
+
+# Round 4 (the send reader gaps, 2026-11-30, A2): a cap said on the amount of a request — "send max a quarter of my usdc to bob.sui", "swap max
+# 10 usdc to sui", "withdraw at most half my usdc from navi", "deposit up to 25% of my usdc into perps" — is that amount. The one-step readers
+# took "max" for ALL and sent, swapped, lent or withdrew everything; the multi-step reader already read the amount (review 5). One reading,
+# before any reader: the cap words go. Only right after the request's own verb at the start ("can i lend up to half of my margin" is a
+# question, "navi pays up to 8%" a rate), and a number only when it is an amount (never "max 3x", "up to 10% slippage", "max 2 times").
+_CAP_LEAD = (r"^\s*(?:(?:please|pls|plz|kindly|just|ok|okay|hey|kivy|so|now)\b[\s,!.]{0,3})*(?:(?:can|could|would|will)\s+you\s+(?:please\s+|pls\s+)?"
+             r"|i\s+(?:want|wanna|need|would\s+like)\s+(?:to\s+)?|i'?d\s+like\s+to\s+)?")
+_CAP_VERB = (r"(?:send|sned|snd|transfer|trasnfer|tranfer|trnasfer|pay|give|tip|forward|wire|move|shift|swap|convert|exchange|trade|sell|lend|supply|deposit|put|park|add|fund"
+             r"|withdraw|redeem|take|pull|remove|stake|unstake|use|spend)")
+_CAP_WORD = r"(?:(?:a\s+)?max(?:imum)?\.?(?:\s+of)?|at\s+(?:the\s+)?most|up\s+to|no\s+more\s+than|not\s+more\s+than)"
+_CAP_SHARE = (r"(?:half|(?:a|an|one|two|three|four|five|six|seven|eight|nine)\s+(?:half|halves|thirds?|quarters?|fifths?|sixths?|sevenths?|eighths?|ninths?|tenths?)"
+              r"|(?:the\s+)?(?:third|quarter|fifth|sixth|seventh|eighth|ninth|tenth)\s+of)\b")
+_CAP_RCPT = r"(?:0x[0-9a-fA-F]{6,}|@?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.sui|@[a-z0-9-]{2,})"   # a recipient said first: "send bob.sui max a quarter …"
+_CAP_RE = re.compile(r"(?i)(%s%s(?:\s+(?:out|over|back))?(?:\s+%s)?\s+)%s\s+(?=%s|\$\s?\d|(\d+(?:\.\d+)?)(?![\w.]))" % (_CAP_LEAD, _CAP_VERB, _CAP_RCPT, _CAP_WORD, _CAP_SHARE))
+# … and a cap said at the END of the request ("swap usdc to sui, max 10", "lend my usdc on navi (max a quarter)", "withdraw my usdc from navi
+# and send it to bob.sui, max 10"): the amount of the request's first step, put right after its verb and coin ("swap 10 usdc to sui") — it
+# was ALL (review 2026-11-30). Only when the verb is followed by the coin and nothing else in the request is an amount or a share; "up to N%"
+# at the end may be a rate, so it is left as typed.
+_TAIL_SHARE = r"(?:half|(?:a|an|one|two|three)\s+(?:half|third|quarter|fifth|tenth)s?)"
+_TAIL_CAP_RE = re.compile(r"(?i)[\s,;(]{1,4}(?:but\s+|and\s+)?(?P<cap>%s)\s+(?P<amt>\$\s?\d+(?:\.\d+)?|\d+(?:\.\d+)?(?:\s?%%)?|%s)"
+                          r"(?:\s+(?P<c>(?!(?:please|pls|thanks|thx|ty)\b)[A-Za-z][A-Za-z0-9]{1,9}))?\s{0,3}\)?(?:\s{1,3}(?:please|pls|thanks|thx|ty))?[\s.!]{0,4}$" % (_CAP_WORD, _TAIL_SHARE))
+_HEAD_COIN_RE = re.compile(r"(?i)^(%s%s(?:\s+(?:out|over|back))?(?:\s+%s)?)\s+(?:(?:all|everything)\s+(?:of\s+)?)?(?:(?:my|the|our)\s+)?(%s)\b"
+                           % (_CAP_LEAD, _CAP_VERB, _CAP_RCPT, _WORD))   # ("swap all my usdc to sui, max 10": the cap bounds "all" — 10, never all)
+_NOT_AMT_AFTER = re.compile(r"(?i)\d+(?:\.\d+)?\s*(?:%\s*)?(?:x\b|×|times\b|days?\b|weeks?\b|months?\b|years?\b|hours?\b|hrs?\b|minutes?\b|mins?\b|apy\b"
+                            r"|apr\b|yield\b|slippage\b|fees?\b|leverage\b|lev\b)")
+# a cap at the end bounds the request's own amount only when nothing else in it could be what it bounds (review 2, 2026-11-30): a kept part, a
+# fee, gas or slippage ("swap all my sui to usdc, keep max 2" swapped the 2 meant to stay; "…, fee max 1" swapped 1), a split ("lend usdc on navi
+# and send the rest to bob.sui, max 10" lent 10 and sent the other 140), or a second person ("send usdc to bob.sui and alice.sui, max 10")
+_TAIL_NOT = re.compile(r"(?i)\b(?:keep\w*|kep|leav\w*|left|except\w*|excluding|minus|less|sav(?:e|ing)|hold\w*|reserv\w*|fees?|gas|slip\w*|toleran\w*"
+                       r"|impact|spread|rest|remain\w*|leftovers?|else|each|both|others?|split|between|per)\b")
+# … and the word right before the cap names what it bounds when it is no part of the request: "… at max 1%", "… price max 1.5", "… rate max 5"
+# ("swap usdc to sui at the best price, max 10": after a comma the cap starts a clause of its own — the amount)
+_TAIL_PREV_NOT = re.compile(r"(?i)\b(?:at|with|of|for|by|under|below|above|over|than|from|in|on|to|into|is|be|was|were|and|but|or|if|when)$")
+_TAIL_PREV_WHAT = re.compile(r"(?i)\b(?:price|rate|apy|apr|yield|interest|leverage|lev|stop|limit|loss|profit)$")
+_TAIL_STEP_V = re.compile(r"(?i)\b(?:send|sned|snd|transfer|pay|give|tip|forward|wire|move|shift|swap|convert|exchange|trade|sell|buy|lend|supply|deposit"
+                          r"|put|park|stake|unstake|add|fund|withdraw|redeem|take|pull|keep|leave|use|spend|get|bridge|close|long|short)\b")
+# a later step keeps the money of the first only after a withdrawal, and only when it moves that same coin on whole ("withdraw my usdc from navi
+# and send it to bob.sui, max 10": withdraw 10 and send it): a swap in between makes "max 10" a cap on either coin — as typed
+_TAIL_HEAD_V = re.compile(r"(?i)(?:withdraw|redeem|take|pull)$")
+_TAIL_FLOW_V = re.compile(r"(?i)(?:send|sned|snd|transfer|pay|give|tip|forward|wire|move|shift|lend|supply|deposit|put)$")
+_TAIL_RCPT_RE = re.compile(_CAP_RCPT, re.I)
+
+
+def uncap(text):
+    """"send max a quarter of my usdc to bob.sui" -> "send a quarter of my usdc to bob.sui": the cap words said right after the request's own
+    verb, before its amount, taken out (post() runs it, so every reader sees the amount itself). Anything else comes back as typed."""
+    t = str(text or '')
+    m = _CAP_RE.match(t)
+    if not m or m.group(2) and _NOT_AMT_AFTER.match(t, m.end()):
+        return _tail_cap(t)
+    return m.group(1) + t[m.end():]
+
+
+def _tail_cap(t):
+    """"swap usdc to sui, max 10" -> "swap 10 usdc to sui"; "withdraw my usdc from navi, max a quarter" -> "withdraw a quarter of my usdc from
+    navi" (the cap at the end, as its amount: see _TAIL_CAP_RE). Anything else comes back as typed."""
+    m = _TAIL_CAP_RE.search(t)
+    if not m:
+        return t
+    head = t[:m.start()]
+    h = _HEAD_COIN_RE.match(head)
+    if not h or not _coin(h.group(2)) or m.group('c') and _coin(m.group('c')) != _coin(h.group(2)):
+        return t                                      # (the verb's own coin, and a coin said with the cap is that coin: never "max 1% slippage")
+    if amounts(head) or re.search(r'\b(?:all|half|max|everything|entire|whole|thirds?|quarters?|fifths?|tenths?)\b|\d\s?%', head[h.end():], re.I):
+        return t                                      # another amount or share said: the readers' own answer
+    later, v0 = head[h.end():], re.search(r'(%s)(?:\s+(?:out|over|back))?(?:\s+%s)?$' % (_CAP_VERB, _CAP_RCPT), h.group(1), re.I)
+    steps = [s.group(0) for s in _TAIL_STEP_V.finditer(later) if not re.search(r'\bto\s{1,3}$', later[:s.start()], re.I)]   # ("use usdc to buy sui, max
+                                                      # 10": "to buy" says what the use is for — one step, as review 1b read it)
+    if _TAIL_NOT.search(head[h.start(2):]) or _TAIL_PREV_NOT.search(head.rstrip(' ,;(')) or len(_TAIL_RCPT_RE.findall(head)) > 1 \
+            or _TAIL_PREV_WHAT.search(head) and not re.search(r'[,;(]', t[m.start():m.start('cap')]) \
+            or steps and not (v0 and _TAIL_HEAD_V.match(v0.group(1)) and all(_TAIL_FLOW_V.match(s) for s in steps)):
+        return t                                      # a kept part, a fee, a split, two people, or a step that changes the coin: as typed (review 2)
+    amt = ' '.join(m.group('amt').split())
+    if '%' in amt and m.group('cap').lower().startswith('up'):
+        return t                                      # ("lend my usdc on navi up to 8%": a rate, maybe)
+    form = amt if re.match(r'\d', amt) and '%' not in amt else (amt.replace(' ', '') + ' of') if amt.startswith('$') \
+        else (amt.replace(' ', '') + ' of my') if '%' in amt else (amt + ' of my')   # "10", "$10 of", "25% of my", "a quarter of my"
+    return '%s %s %s%s' % (h.group(1), form, h.group(2), head[h.end():])
 
 
 def long_address(text):
@@ -137,9 +231,9 @@ def long_address(text):
 # Numbers that are not money amounts: blanked out (same length, so positions still fit the original text).
 _NOT_AMOUNT = [
     r'0x[0-9a-fA-F]+(?:::\w+)*',                                             # addresses, coin types
-    r'(?<![\w.])@?[a-z0-9-]+(?:\.[a-z0-9-]+)*\.sui\b|(?<![\w@])@[a-z0-9-]{2,}',   # names
+    r'(?<![\w.])@?' + after_dash(r'[\w.]') + r'[a-z0-9-]++(?:\.[a-z0-9-]++)*\.sui\b|(?<![\w@])@[a-z0-9-]{2,}',   # names (kivy/runstart.py)
     r'\b\d{4}-\d{1,2}-\d{1,2}\b|\b\d{1,2}/\d{1,2}/\d{2,4}\b|\b\d{1,2}:\d{2}(?::\d{2})?(?:\s*[ap]\.?m\b\.?)?|\b\d{1,2}\s*[ap]\.?m\b\.?',   # dates, times
-    r'\d+(?:\.\d+)?x\b',                                                     # leverage: 3x
+    r'(?<!\d)\d+(?:\.\d+)?x\b',                                                # leverage: 3x (from a number's first digit: once per run)
     r'(?<![\w.])\d+\s?/\s?\d+(?![\w.])',                                       # a ratio: "50/50 into usdc and wal" (a fraction on a coin is read by post())
     r'(?:\b(?:limit|price|stop(?:[\s-]*loss)?|sl|tp|take[\s-]*profit|trigger|entry)\b(?:\s+(?:at|of|price|to|is|=|:))*\s*|\bat\s+(?:a\s+price\s+of\s+)?|@\s*'
     r'|\bwhen\s+\w+\s+(?:hits|reaches)\s+|\b(?:above|below|under|over|hits|reaches)\s+)\$?\s*\d+(?:\.\d+)?(?!\s*x\b)',   # prices
@@ -230,7 +324,7 @@ def first_dollars(text):
 def several(text):
     """True for a request with more than one action or more than one recipient (the multi-step and multi-send readers)."""
     t = str(text or '')
-    return len(re.findall(r'\b%s\b' % _ONE_VERB, t, re.I)) > 1 or len(set(x.lower() for x in re.findall(RCPT, t, re.I))) > 1
+    return len(re.findall(r'\b%s\b' % _ONE_VERB, t, re.I)) > 1 or len(set(x.lower() for x in RCPT_ALL_RE.findall(t))) > 1
 
 
 def dollars_ask(msg, usd, coin, px):
@@ -265,6 +359,11 @@ def first_coin(text):
     return (a['v'], a['cw'], a['e']) if a else None
 
 
+_USD_B_RE = re.compile(r'(?i)(?<![\w$.])(?:us\s?\$|usd)\s*$')    # amounts(): what the text before a number ends with, read with ends_at
+_DIGIT_END_RE = re.compile(r'\d\s*$')                          # (only the end of it: one full scan per number made a long message slow,
+_PV_RE = re.compile(r'\b(' + _WORD + r')\s+$')                  # 2026-12-04)
+
+
 def amounts(text):
     """Every money amount in a sentence, in order: [{'v': 5.0, 'kind': 'units' | 'usd' | 'pct', 'coin': 'USDC' or None,
     's': start, 'e': end, 'cw': the coin word when it follows the number}]. A number counts when it sits on a coin or a
@@ -273,12 +372,13 @@ def amounts(text):
     rates, reference and account numbers, and counts ("3 times") are not amounts."""
     t, raw = _mask(text), str(text or '')
     AMT_VERB, MONEY_NOUNS = _words()[2:]
+    verb_rx = re.compile(r'\b%s\s+(?:me\s+|it\s+|them\s+|only\s+|just\s+|about\s+|around\s+)?$' % AMT_VERB, re.I)
     out = []
     for m in re.finditer(r'(?<![\w.,$])(\$\s*)?(%s)(?![\w]|\.\d)(\s*(?:%%|percent\b))?' % NUM, t):
-        before, after = t[:m.start()], t[m.end():]
+        after = t[m.end():]
         usd_w = re.match(r'\s*(?:(?:usd|dollars?|bucks)\b(?!\s*c)|\$(?![\w$]|\s?\d))', after, re.I)
-        usd_b = None if m.group(3) or usd_w else re.search(r'(?i)(?<![\w$.])(?:us\s?\$|usd)\s*$', before)   # "usd 5", "US$ 5"
-        if usd_b and re.search(r'\d\s*$', before[:usd_b.start()]):
+        usd_b = None if m.group(3) or usd_w else ends_at(_USD_B_RE, t, m.start())   # "usd 5", "US$ 5"
+        if usd_b and ends_at(_DIGIT_END_RE, t, usd_b.start()):
             usd_b = None                              # "10 usd 5 sui": the usd belongs to the 10
         a = {'v': float(m.group(2)), 's': m.start(), 'e': m.end(), 'ne': m.end(2), 'coin': None, 'cw': None}
         if m.group(1) or usd_w or usd_b:
@@ -293,10 +393,10 @@ def amounts(text):
             continue
         nx = re.match(r'(\s+(?:of\s+)?(?:(?:my|the|your|our|this|that)\s+)?)(' + _WORD + r')\b', after)
         noun = bool(nx and nx.group(2).lower() in MONEY_NOUNS | {'it', 'them'})
-        verb = bool(re.search(r'\b%s\s+(?:me\s+|it\s+|them\s+|only\s+|just\s+|about\s+|around\s+)?$' % AMT_VERB, before, re.I))
+        verb = bool(ends_at(verb_rx, t, m.start()))
         if m.group(3):                                # 'ctx': the share sits on a coin, money or a verb ("100 % sure" does not);
             a['kind'] = 'pct'                         # 'pc': its coin ("50% of my usdc") — for the AI gates (said())
-            pv = re.search(r'\b(' + _WORD + r')\s+$', before)
+            pv = ends_at(_PV_RE, t, m.start())
             a['pc'] = (_coin(nx.group(2)) if nx else None) or (_coin(pv.group(1)) if pv and not noun else None)
             a['ctx'] = bool(a['pc'] or noun or verb)
             out.append(a)
@@ -305,7 +405,7 @@ def amounts(text):
         if nx and _coin(nx.group(2)):
             a['coin'], a['cw'] = _coin(nx.group(2)), nx.group(2)
             a['e'] += nx.end()
-        pv = re.search(r'\b(' + _WORD + r')\s+$', before)
+        pv = ends_at(_PV_RE, t, m.start())
         if m.group(2) == '2' and pv and _coin(pv.group(1)) and re.match(r'\s+(?:0x|@|[\w-]+\.sui\b|' + _WORD + r'\b)', raw[m.end():]):
             continue                                  # "usdc 2 bob.sui", "usdc 2 sui": chat shorthand for "to", not an amount
         if not a['coin'] and pv and not noun:
@@ -341,14 +441,25 @@ def _typed(a, coin_word=None):
 # Words that take an amount back. "no" alone counts only between two numbers ("50 no 5") or after a comma or dash.
 _MARK = (r"i\s+mean(?:t)?|sorry|oops|whoops|no\s+wait|wait\s+no|wait|actually|make\s+(?:that|it)|correction|or\s+rather|rather|typo"
          r"|scratch\s+that|my\s+bad|nope")
-_FILL = r"(?:(?:i\s+mean(?:t)?|make\s+(?:that|it)|it'?s|it\s+is|just|only|should\s+be|change\s+(?:that|it)\s+to)\b[\s,:]*)*"
+_FILL = r"(?:(?:i\s+mean(?:t)?|make\s+(?:that|it)|it'?s|it\s+is|just|only|should\s+be|change\s+(?:that|it)\s+to)\b[\s,:]*+)*"
 _AMT = r'\$?\s*%s' % NUM
+# Both correction patterns read each stretch of text in ONE way (2026-12-04). correction() runs on the MASKED text, where a name or an
+# address is a run of spaces: "send 10 bob.sui bob.sui …" (2,000 characters) took ~200 s of CPU in A, because three \s* with only optional
+# signs between them (\s*,?\s*\(?\s*) split one run in every way, and a [\s,:]* before the new amount's own \s* did the same. Now:
+#   - a sign or "(" takes the spaces after it with it: \s*(?:,\s*)?(?:\(\s*)? reads what \s*,?\s*\(?\s* read, in one way;
+#   - [\s,:]*+ after a correction word never gives spaces back (the new amount's \s* would only take them again: the same match);
+#   - A never starts deep inside a run of spaces (?!(?<=\s\s)\s): the start one space earlier is tried first and finds the same;
+#   - B's head runs to the FIRST digit in one way (\D*\d, was .*?\d: tried again from every digit, ~0.6-1.2 s on "10 10 … 10"),
+#     never ends inside a run of spaces (its first space is tried first), and its end reads \s*(?:\)\s*)?(?:[.!]+\s*)?$ (was
+#     \s*\)?\s*[.!]*\s*$, the same words split in every way); its "..." starts only at a run's first dot (the lazy head ending one dot
+#     earlier is tried first and finds the same; "10 ……" re-read the rest of a dot run from every dot: ~0.4 s at 2,000 characters).
+# The matches are the same as before; tests/test_slowreader_20261204.py times them.
 _CORR_A_RE = re.compile(
-    r'(?<![\w.,$])(?P<a>' + _AMT + r')(?P<ap>\s*%)?(?P<ac>\s+(?:of\s+)?(?:my\s+)?' + _WORD + r')??\s*(?:[,;\u2014\u2013-]|\.{2,}|\u2026)?\s*\(?\s*'
-    r'(?:' + _MARK + r'|no)\b[\s,:]*' + _FILL + r'(?P<b>' + _AMT + r')(?![\w]|\.\d)(?P<bp>\s*%)?(?P<bc>\s+(?:of\s+)?(?:my\s+)?' + _WORD + r')?', re.I)
+    r'(?<![\w.,$])(?!(?<=\s\s)\s)(?P<a>' + _AMT + r')(?P<ap>\s*%)?(?P<ac>\s+(?:of\s+)?(?:my\s+)?' + _WORD + r')??\s*(?:(?:[,;\u2014\u2013-]|\.{2,}|\u2026)\s*)?(?:\(\s*)?'
+    r'(?:' + _MARK + r'|no)\b[\s,:]*+' + _FILL + r'(?P<b>' + _AMT + r')(?![\w]|\.\d)(?P<bp>\s*%)?(?P<bc>\s+(?:of\s+)?(?:my\s+)?' + _WORD + r')?', re.I)
 _CORR_B_RE = re.compile(
-    r'^(?P<head>.*?\d.*?)(?P<cut>\s*)(?:(?P<p>[,;\u2014\u2013-]|\.{2,}|\u2026|\()\s*)?(?:(?:' + _MARK + r')|(?P<weak>no))\b[\s,:]*' + _FILL +
-    r'(?P<b>' + _AMT + r')(?![\w]|\.\d)(?P<bp>\s*%)?(?:\s+(?P<bc>' + _WORD + r'))?\s*\)?\s*[.!]*\s*$', re.I | re.S)
+    r'^(?P<head>\D*\d.*?)(?<!\s)(?P<cut>\s*)(?:(?P<p>[,;\u2014\u2013-]|(?<!\.)\.{2,}|\u2026|\()\s*)?(?:(?:' + _MARK + r')|(?P<weak>no))\b[\s,:]*+' + _FILL +
+    r'(?P<b>' + _AMT + r')(?![\w]|\.\d)(?P<bp>\s*%)?(?:\s+(?P<bc>' + _WORD + r'))?\s*(?:\)\s*)?(?:[.!]+\s*)?$', re.I | re.S)
 
 
 CHANGED = ('', '')                                   # correction(): the amount AND its coin were changed — a changed order, not read here
@@ -363,9 +474,9 @@ def correction(text):
     "send 50 usdc to bob.sui, sorry 5". Returns (the sentence with only the corrected amount, "Read as 5 USDC."), None when
     there is no correction, or CHANGED when the correction also names another coin ("send 50 usdc, i mean 5 sui": both were
     sent). Only an amount is corrected here: a changed coin, place or recipient stays with the read guard, which refuses to guess."""
-    t0 = str(text or '')
-    t = _mask(t0)
-    m = _CORR_A_RE.search(t)
+    t0 = ' '.join(str(text or '').split())            # one space for every run of whitespace: both patterns put \s* next to .*? or another
+    t = _mask(t0)                                     # \s*, so a long run was tried split by split (2026-11-29: ~1,200 spaces in a history
+    m = _CORR_A_RE.search(t)                          # turn made the next reply take 35 s); the sentence returned was squashed this way already
     if m and t0[m.start():m.end()] == m.group(0):     # the two amounts stand side by side (nothing blanked out between them)
         word = lambda g: re.sub(r'^\s+(?:of\s+)?(?:my\s+)?', '', g or '', flags=re.I)
         ac, bc = word(m.group('ac')), word(m.group('bc'))
@@ -429,7 +540,7 @@ def _pair(seg):
         vals = list(dict.fromkeys(a['v'] for a in g))
         coins = {a['coin'] for a in g if a['coin']}
         gaps = [t[g[i]['e']:g[i + 1]['s']] for i in range(len(g) - 1)]
-        gaps = [('to' if re.search(RCPT, seg[g[i]['e']:g[i + 1]['s']], re.I) else '') + x for i, x in enumerate(gaps)]   # "send A 5 usdc and B 3 usdc": B is
+        gaps = [('to' if RCPT_ALL_RE.search(seg[g[i]['e']:g[i + 1]['s']]) else '') + x for i, x in enumerate(gaps)]   # "send A 5 usdc and B 3 usdc": B is
         # the second amount's place (QA 2026-11-17, RDR-V11: both options sent to A)
         calc = len(g) == 2 and re.fullmatch(r'\s*[+x\u00d7*]\s*', gaps[0])        # "5+5", "5 x 5": one value typed twice, still two readings
         if (len(vals) < 2 and not calc) or len(coins) > 1 or len(g) > 3:
@@ -470,7 +581,7 @@ def clause_conflict(text):
     option the whole request with one amount. Also a list of sends ("…, 2 sui to alice.sui and 3 4 sui to carol.sui"). None for
     a one-step request to one place (conflict() has it) or when every clause is fine."""
     t0 = str(text or '')
-    if len(re.findall(r'\b%s\b' % _ONE_VERB, t0, re.I)) < 2 and len(set(x.lower() for x in re.findall(RCPT, t0, re.I))) < 2:
+    if len(re.findall(r'\b%s\b' % _ONE_VERB, t0, re.I)) < 2 and len(set(x.lower() for x in RCPT_ALL_RE.findall(t0))) < 2:
         return None
     from .chains import CHAIN_SPLIT                   # the multi-step reader's own clause breaks, and an order after a money step
     ends = sorted((m.start(), m.end()) for rx in (CHAIN_SPLIT, _ORDER_SPLIT_RE) for m in rx.finditer(t0))
@@ -580,7 +691,7 @@ def conflict(text):
     first. Also a fraction that stands on no coin ("send 1/2 to …") in a one-step request. None when the sentence is fine,
     or has several steps or recipients (their own readers pair each amount with its part)."""
     t0 = _BETWEEN_RE.sub('', str(text or ''))           # "between 5 and 10 usdc": a range of amounts, not a split between places
-    if len(re.findall(r'\b%s\b' % _ONE_VERB, t0, re.I)) != 1 or _MANY_RE.search(t0) or len(set(x.lower() for x in re.findall(RCPT, t0, re.I))) > 1:
+    if len(re.findall(r'\b%s\b' % _ONE_VERB, t0, re.I)) != 1 or _MANY_RE.search(t0) or len(set(x.lower() for x in RCPT_ALL_RE.findall(t0))) > 1:
         return None
     fr = _FRAC_LEFT_RE.search(re.sub(r'0x[0-9a-fA-F]+', ' ', t0))
     if fr and int(fr.group(1)) < int(fr.group(2)):
@@ -664,8 +775,10 @@ _VAGUE = (r"some|a\s+(?:little\s+)?bit|(?:only\s+)?a\s+little|part\s+of\s+(?:it|
           r"|a\s+few|a\s+couple|most\s+of|double|a\s+lot|lots|plenty|a\s+dozen|dozens")
 _NUM_WORDS = (r"two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty"
               r"|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred|thousand")
-_SHARES = (r"(?:a|an|one|two|three|four|five|six|seven|eight|nine|\d+)\s+(?:thirds|quarters|fifths?|sixths?|sevenths?|eighths?|ninths?|tenths?|hundredths?)"
-           r"|(?:two|three|four|five|six|seven|eight|nine|\d+)\s+(?:thirds?|quarters?)")
+_SHARES = (r"(?:a|an|one|two|three|four|five|six|seven|eight|nine|\d+)\s+(?:thirds|quarters|fifths?|sixths?|sevenths?|eighths?|ninths?|tenths?|hundredths?"
+           r"|elevenths?|twelfths?|(?:thir|four|fif|six|seven|eigh|nine)teenths?|(?:twen|thir|for|fif|six|seven|eigh|nine)tieths?|thousandths?)"
+           r"|(?:two|three|four|five|six|seven|eight|nine|\d+)\s+(?:thirds?|quarters?)")   # ("a twentieth", "a fiftieth" withdrew and sent ALL:
+                                                      # asked like "a hundredth" — review 2026-11-30)
 _UNREAD_RE = re.compile(r"(?i)(?<![\w.])(%s|%s|%s)(?![\w.])" % (_SHARES, _VAGUE, _NUM_WORDS))
 _PICKER = re.compile(r"(?i)(?:some|a\s+(?:little\s+)?bit|(?:only\s+)?a\s+little|part\s+of\s+(?:it|that|them)|a\s+(?:small\s+|big\s+|large\s+|tiny\s+)?(?:part|portion|share|chunk|piece))$")
 _REPEAT_RE = re.compile(r"(?i)\b(?:twice|thrice|(?:two|three|four|five|\d+)\s+times|\d+\s+(?:payments|instal{1,2}ments|transfers)\s+of|in\s+\d+\s+(?:payments|instal{1,2}ments|transfers))\b")
@@ -695,15 +808,35 @@ _SHARE_DEN = {'half': 2, 'halves': 2, 'third': 3, 'thirds': 3, 'quarter': 4, 'qu
 _SHARE_WORD_RE = re.compile(r"(?i)(?<![\w.])(a|an|one|two|three|four|five|six|seven|eight|nine|\d)\s+(%s)(?![\w.])" % '|'.join(sorted(_SHARE_DEN, key=len, reverse=True)))
 
 
-def share_word(text):
-    """A share written in words ("a third", "two thirds", "three quarters", "a fifth", "2 thirds") as 0 < f < 1, or None — the
-    multi-step reader takes it as that share of the step's coin (2026-11-17: 'read them', not ask)."""
+# the same share said without "a" ("withdraw quarter of my usdc from navi and send it to bob.sui"): the multi-step reader read no amount, so
+# ALL of it was withdrawn and sent (review 3, 2026-11-29). Only "… of my / it / that …": "on the third of the month" is a date, never a share
+_BARE_SHARE_RE = re.compile(r"(?i)(?<![\w.])(?<!the )(third|quarter|fifth|sixth|seventh|eighth|ninth|tenth)\s+of\s+(?:my|our|it|that|this|them|those|all)\b")
+# … and said with "the" when "of my / our / your" follows: "withdraw the third of my usdc from navi" withdrew ALL of it (the send reader gaps,
+# 2026-11-30, A1). "the third of this month", "on the third", "by the 3rd", "the third of december" stay dates
+_THE_SHARE_RE = re.compile(r"(?i)(?<![\w.])(?<!on )(?<!by )(?<!until )(?<!till )(?<!before )(?<!after )(?<!from )(?<!since )"
+                           r"(?:the|teh|hte)\s+(third|quarter|fifth|sixth|seventh|eighth|ninth|tenth)\s+of\s+(?:my|our|your)\b")   # ("teh third of my
+                                                      # usdc … and send it" withdrew and sent ALL: a typo of "the" too, 2026-11-30)
+
+
+def share_span(text):
+    """share_word's reading with where it was said: (f, its start, bare) — bare for one said with no count word ("quarter of my usdc",
+    "the third of my usdc") — or None. The multi-step reader reads a share only where it is the step's amount (kivy/chains.py chain_amount,
+    review 4); the one-step withdraw reads it there too (kivy/lending.py wd_preset, 2026-11-30)."""
     m = _SHARE_WORD_RE.search(str(text or ''))
     if not m:
-        return None
+        bs = [x for x in (_BARE_SHARE_RE.search(str(text or '')), _THE_SHARE_RE.search(str(text or ''))) if x]
+        b = min(bs, key=lambda x: x.start()) if bs else None
+        return (1 / _SHARE_DEN[b.group(1).lower()], b.start(), True) if b else None
     n = _SHARE_NUM.get(m.group(1).lower()) or int(m.group(1))
     d = _SHARE_DEN[m.group(2).lower()]
-    return n / d if 0 < n < d else None
+    return (n / d, m.start(), False) if 0 < n < d else None
+
+
+def share_word(text):
+    """A share written in words ("a third", "two thirds", "three quarters", "a fifth", "2 thirds", "quarter of") as 0 < f < 1, or None —
+    the multi-step reader takes it as that share of the step's coin (2026-11-17: 'read them', not ask)."""
+    sp = share_span(text)
+    return sp[0] if sp else None
 
 
 def frac(text):
@@ -725,10 +858,29 @@ _LESS_RE = re.compile(r'(?i)(?<![\w.,$])(\$?%s)(\s+%s)?\s+(?:(less|minus|plus)\s
                       r'|(less|minus|plus|after|before|net\s+of|incl(?:uding|\.)?|excl(?:uding|\.)?)\s+(?:the\s+)?(?:network\s+)?(fees?|gas|tax(?:es)?)\b)' % (NUM, _WORD, NUM))
 
 
+# A share of a share ("withdraw a quarter of half my usdc from navi and send it to bob.sui" withdrew the half, the quarter dropped; "send a
+# quarter of half my usdc" sent half): every reader reads ONE share, so it is asked — one plain question, no guess (the send reader gaps,
+# 2026-11-30, A3). Shares as the readers write them: "25%", "half", "a third", "two thirds", "quarter", "1/4".
+_ONE_SHARE = (r"(?:\d+(?:\.\d+)?\s?%|half|(?:a|an|one|two|three|four|five|six|seven|eight|nine|\d)\s+(?:halves|half|thirds?|quarters?|fifths?|sixths?|sevenths?"
+              r"|eighths?|ninths?|tenths?)|third|quarter|fifth|sixth|seventh|eighth|ninth|tenth|[1-9]\d?\s?/\s?[1-9]\d?)")
+_SHARE_OF_SHARE_RE = re.compile(r"(?i)(?<![\w./])(%s)\s+of\s+(?:(?:the|my|a|an|your|our)\s+)?(%s)(?![\w./%%-])(?!\s+(?:wallets?|accounts?|markets?|vaults?|pools?|positions?"
+                                r"|payments?|transactions?|steps?|times?)\b)" % (_ONE_SHARE, _ONE_SHARE))   # ("half of my third wallet" is a count)
+SHARE_OF_SHARE = 'How much is "%s"? Say the amount as one number or one share — e.g. "20 USDC", "20%%" or "half".'
+
+
+def share_of_share(text):
+    """"a quarter of half", "half of a third", "25% of half" as typed (spaces squashed), or None."""
+    m = _SHARE_OF_SHARE_RE.search(str(text or ''))
+    return ' '.join(str(text)[m.start():m.end()].split()) if m else None
+
+
 def modified(text):
     """Words that change a typed amount ("send half of 10 usdc", "send 10 usdc less 2", "…plus 2", "…minus fees") were dropped and
-    the typed number sent (QA 2026-11-17, RDR-V12). Which amount? A choice card, a plain ask, or None."""
+    the typed number sent (QA 2026-11-17, RDR-V12). Which amount? A choice card, a plain ask, or None. A share of a share ("a quarter of
+    half my usdc") is asked too (2026-11-30)."""
     t0 = str(text or '')
+    if share_of_share(t0):
+        return {'text': SHARE_OF_SHARE % share_of_share(t0)}
     m = _SHARE_OF_RE.search(t0)
     if m and len(re.findall(r'\b%s\b' % _ONE_VERB, t0, re.I)) > 1:
         m = None                                      # multi-step: "swap a third of 0.3 usdc …, lend the other 0.2" — the step reader takes the share (2026-11-17)

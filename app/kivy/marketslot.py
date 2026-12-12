@@ -99,9 +99,13 @@ def _own(t, toks, k, names, live):
     return toks[own[0]][2], toks[own[-1]][3], ' '.join(toks[x][1].lower() for x in own)
 
 
-def _forward(t, toks, i, live, perps):
+_MEMO_FROM = 8                                       # side words in a message from which read() fills _forward's memo first
+
+
+def _forward(t, toks, i, live, perps, memo=None):
     """The slot the side word toks[i] opens, read forward in its clause: (a slot with a market, None) or (None, what else was
-    found: ('own', s, e, key, side token) for a word that is no market, ('eng', …) for an English word right after the side word)."""
+    found: ('own', s, e, key, side token) for a word that is no market, ('eng', …) for an English word right after the side word).
+    memo: the answers already read from later side words (read() fills it from the end when there are many, 2026-12-04)."""
     side = i
     names = lambda: toks[side][1].lower() in ('long', 'short', 'ape') or perps
     k, passed, first, own, eng, skipped = i + 1, False, True, None, None, 0
@@ -124,6 +128,11 @@ def _forward(t, toks, i, live, perps):
         if w in SIDES:                               # the side word nearest the market ("…, long sui $10"), but "short sell btc" stays
             if _dir(w) != _dir(toks[side][1]) or toks[side][1].lower() not in ('long', 'short'):   # a short, never a sell that asks
                 side = k                             # spot or perps
+                if memo is not None and k in memo and not passed and own is None and eng is None and not skipped:
+                    # nothing read yet: the rest reads as from side word k itself, but never as "an English word right after the side
+                    # word" (first is over) — the same answer, without walking on from every side word of "buy buy buy …" (2026-12-04)
+                    hit, other = memo[k]
+                    return (dict(hit) if hit else None), (other if other and other[0] == 'own' else None)
             k, first = k + 1, False
             continue
         run = _run(toks, k)
@@ -201,11 +210,16 @@ def read(text):
         return None                                  # the market list can't be read: nothing is called "not a market"
     toks = _toks(t)
     perps = bool(PERPS_RE.search(t))
-    found = []
-    for i, x in enumerate(toks):
-        if x[0] != 'w' or x[1].lower() not in SIDES:
-            continue
-        hit, other = _forward(t, toks, i, live, perps)
+    found, memo = [], {}
+    sides = [i for i, x in enumerate(toks) if x[0] == 'w' and x[1].lower() in SIDES]
+    if len(sides) > _MEMO_FROM:                      # many side words ("buy buy buy …"): each one's answer read once, from the end
+        for i in reversed(sides[1:]):
+            try:
+                memo[i] = _forward(t, toks, i, live, perps, memo)
+            except Exception:                        # read in turn below, as before
+                pass
+    for i in sides:
+        hit, other = memo[i] if i in memo else _forward(t, toks, i, live, perps, memo)
         if not hit and not (other and other[0] == 'own'):
             hit = _backward(t, toks, i, live, perps) or hit
         if hit:

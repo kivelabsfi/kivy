@@ -25,6 +25,7 @@ asked (perps or wallet), never rewritten. Not when one of their own account name
 # own. Pure text work: no chain reads (free and resolve are handed in). Test: tests/test_perpsend_20261126.py.
 import re
 import threading
+from . import amounts as AM
 from . import perpacct as PERPACCT
 from . import perpslend as PL
 from .config import disp
@@ -40,7 +41,10 @@ _OF_MY = (r'(?:(?:(?P<n1>%s)(?:\s*usdc)?\s+of|(?P<rel>all|half|a\s+third|a\s+qua
           r'|(?:\$\s?(?P<n2>%s)|(?P<n3>%s))\s+%s\s+(?:usdc|money|margin))' % (_N, _PERPS, _N, _N, _PERPS))   # "half my perps usdc", "5 perps usdc"
 # a recipient as one whole token: @name, name.sui, sub.name.sui, a full address ("bob@mysten" is none of them: never a part of it)
 _NAME = r"(?P<name>@[A-Za-z][\w-]*(?:\.[\w-]+)*|[A-Za-z0-9][\w-]*(?:\.[\w-]+)*\.sui|0x[0-9a-fA-F]{64})(?![\w@/:-]|\.\w|['’]s\b)"
-_FROM = r'(?:from|out\s+of)\s+' + PL._PLACE + r'(?:\s+margin)?'
+# the perps account's money said as margin: "from margin", "from my margin", "from my margin balance" sent WALLET usdc (the send reader gaps,
+# 2026-11-30, B1) — the same as "from perps". ("margin account" was one of _PLACE's names already.)
+_MARGIN = r'(?:(?:my|the|our)\s+)?(?:free\s+|spare\s+|idle\s+)?margin(?:\s+(?:account|acct|acc|balance))?'
+_FROM = r'(?:from|out\s+of)\s+(?:' + PL._PLACE + r'(?:\s+margin)?|' + _MARGIN + r')'
 _T = [re.compile(PL._LEAD + p + PL._TAIL, re.I) for p in (
     r'(?:send|transfer|move|pay|give|withdraw)\s+(?:over\s+|out\s+)?' + _AMT + r'\s+' + _FROM + r'\s+(?:over\s+)?to\s+' + _NAME,   # send 5 usdc from perps to bob.sui
     r'(?:send|transfer|move|pay|give)\s+(?:over\s+)?' + _AMT + r'\s+to\s+' + _NAME + r'\s+' + _FROM,                               # send 5 usdc to bob.sui from perps
@@ -117,8 +121,8 @@ def wording(t, history=None, names=(), signed=False):
     amt = how and _LONE_AMT.match(t)
     if amt and _amount(amt.groupdict()) and chain_safe(how.group(1)) and _theirs(how.group(1), history):   # "10" after "How much of your perps USDC …?"
         return _said(_amount(amt.groupdict()), how.group(1))
-    s = PL._ONE_GO.sub('', t)
-    if s.rstrip().endswith('?') and not PL._POLITE.match(t):   # "send 5 usdc from perps to bob.sui?" is a question, "can you …?" an order
+    s = AM.uncap(PL._ONE_GO.sub('', t))              # "send max 5 usdc from perps to bob.sui": a cap is the amount (amounts.uncap, the one reading; this
+    if s.rstrip().endswith('?') and not PL._POLITE.match(t):   # runs before tidy_amounts, 2026-11-30). "send 5 usdc from perps to bob.sui?" is a question, "can you …?" an order
         return t
     for p in _T:
         m = p.match(s)
@@ -135,7 +139,7 @@ _NAMEISH = r'(?:@[\w.-]+|[\w-]+(?:\.[\w-]+)*\.sui|0x[0-9a-f]{6,})'
 # "from perps losses", "from the perps close", "from aftermath finance pool" say where something else comes from)
 _AFTER_SRC = (r"(?=\s*(?:$|[,;:.!?)#]|\b(?:to|and|then|please|pls|plz|thanks|thx|ty|now|asap|today|instead|into|for|so|as|because|cause|coz|cuz|bc|since|in\s+one|account\s*\d)\b"
               r"|@|0x|[\w-]+(?:\.[\w-]+)*\.sui\b))")
-_SRC_PLACE = (r"(?:from|out\s+of)\s+(?:%s(?:\s+margin)?|my\s+(?:free\s+|spare\s+|idle\s+)?margin(?:\s+account)?|(?:the\s+)?margin\s+account|af)\b(?![.'’-]\w)" % PL._PLACE) + _AFTER_SRC
+_SRC_PLACE = (r"(?:from|out\s+of)\s+(?:%s(?:\s+margin)?|%s|af)\b(?![.'’-]\w)" % (PL._PLACE, _MARGIN)) + _AFTER_SRC   # (bare "margin" and "margin balance" too: B1)
 # one clause: "send 5 sui to bob.sui so he can withdraw from perps", "… who i know from perps" do not take the send from perps
 _BREAK = re.compile(r"(?i)[,;:!?]|(?<=[a-z])\.(?=\s|$)|\s[-–—]\s|\b(?:so|because|cause|coz|cuz|bc|since|as|while|when|whenever|if|unless|once|after|before|then|who|whom|whose|which"
                     r"|and\s+(?:then\s+)?(?:i|he|she|they|we|you)|i'?ll|i\s+will|i'?m|i\s+am)\b")

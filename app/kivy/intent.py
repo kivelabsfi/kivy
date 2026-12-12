@@ -6,12 +6,12 @@ and tests that use them through server.py (S.name, kivy.seam) are unchanged."""
 # intent_ask is called by code_answer and widget_reply; wallet_snapshot feeds the AI prompt (server.py).
 # Imports: stdlib, settings, the earlier kivy modules and the leaf modules (config, patterns, intentwords) at the top;
 # the other reader modules at the END (they call each other in a cycle — see the note there).
-import difflib
 import json
 import re
 import unicodedata
 from pathlib import Path
 from . import amounts as AM
+from .closest import close_matches
 from .config import disp
 from .intentwords import AMOUNT_WORD_RE, COIN_NAMES, INTENT_FORMS, INTENT_STOP, QUESTION_RE, VERB_OF
 from .patterns import ADDR_NAME_RE, in_span, name_spans
@@ -71,7 +71,7 @@ def other_unknown(msg):
         return [w for w in re.findall(r'[a-z]{3,}', bare) if w not in fixed and w not in ENGLISH and not ckey(w) and not chart_symbol(w)
                 and w not in MARKET_WORDS                # a market's name ("dogecoin", "nikkei"): the one table's words (kivy/marketnames.py, 2026-11-27)
                 and not near_english(w) and w not in {'kivy', 'navi', 'suilend', 'perps', 'ember', 'matrixdock', 'aftermath', 'usdsui', 'pls', 'plz', 'ape', 'apy', 'apr'}
-                and not difflib.get_close_matches(w, wallets, n=1, cutoff=0.6)]
+                and not close_matches(w, wallets, n=1, cutoff=0.6)]
     except Exception:
         return []
 
@@ -80,7 +80,7 @@ def near_english(w, cutoff=0.8):
     """A word one typo away from a common English word ('swpa', 'balanse') — still English."""
     if len(w) < 4:
         return False
-    return bool(difflib.get_close_matches(w, ENGLISH_LONG.get(w[0], ()), n=1, cutoff=cutoff))
+    return bool(close_matches(w, ENGLISH_LONG.get(w[0], ()), n=1, cutoff=cutoff))
 
 
 try:                                                  # 10,000 common English words (google-10000-english, no swears): never "fixed" as typos
@@ -94,7 +94,8 @@ except Exception:
     ENGLISH_LONG = {}
 FOREIGN_WORDS = {w for w in FOREIGN_WORDS if len(w) >= 4 and w not in ENGLISH} if ENGLISH else set()   # no word list: the short-sentence rule is off
 NEVER_FIX = {'paused', 'pause', 'pauses', 'pausing', 'unlent', 'loose', 'unchanged', 'retrieve', 'chats', 'chat', 'wallets', 'accounts', 'usdt', 'twap', 'tell', 'their', 'year', 'great', 'buggy', 'fetch', 'fetcher', 'headings', 'learns', 'shortcut', 'pepe', 'rebalance', 'rebalancing', 'rebalanced', 'equalize', 'equalise', 'consolidate', 'staked', 'staking', 'unstake', 'tidy', 'leftovers', 'dust', 'safest', 'collateral', 'everywhere', 'gas', 'asap', 'af', 'usde',
-             'withdrew', 'withdrawn', 'sent', 'lent', 'moved', 'deposited', 'swapped', 'transferred', 'redeemed', 'received'}   # asap became 'swap' (2026-11-25)   # + the new-situation words, 2026-10-24 ('rebalance' became 'balance')   # USDT is another coin, TWAP an order type (2026-10-22 scan)   # a past move is never "fixed" into an order: "i just withdrew …" became "i just withdraw …" (review 3)
+             'withdrew', 'withdrawn', 'sent', 'lent', 'moved', 'deposited', 'swapped', 'transferred', 'redeemed', 'received', 'parked'}   # asap became 'swap' (2026-11-25)   # + the new-situation words, 2026-10-24 ('rebalance' became 'balance')   # USDT is another coin, TWAP an order type (2026-10-22 scan)   # a past move is never "fixed" into an order: "i just withdrew …" became "i just withdraw …" (review 3)
+# ('parked': "the 0.1 usdc i have parked on navi" became "i have park on navi", said back as "Read as": review 4, 2026-11-29)
 # the words before a misspelt "withdrew" that keep it a report ("i witdrew", "i just witdrew", "we've already witdrew"): reviews 2 and 3, 2026-11-28
 PAST_LEAD = r"\b(?:i|we|you|they|i've|we've|have|has|had)(?:\s+(?:just|already|recently|actually|also|then|finally))?\s*$"
 
@@ -145,7 +146,7 @@ def intent_parse(msg):
         if st:                                       # an ending of a job word: understood, no "did you mean"
             tools.append(st); continue
         if lw in at_mkt and lw not in NEVER_FIX:
-            mk = [x for x in difflib.get_close_matches(lw, list(LEND_MARKET_WORDS), n=1, cutoff=0.74) if lw not in ENGLISH or len(x) == len(lw)]
+            mk = [x for x in close_matches(lw, list(LEND_MARKET_WORDS), n=1, cutoff=0.74) if lw not in ENGLISH or len(x) == len(lw)]
             if mk:                                   # 'on nave' / 'from sulend': the market (review P-25); a real word only if one letter is off ('navy', not 'member')
                 fixes.append((w, mk[0])); continue
         if lw in ENGLISH or lw in NEVER_FIX or chart_symbol(w):   # a real word or a real market is not a typo (tell -> sell, chat -> chart…)
@@ -154,18 +155,18 @@ def intent_parse(msg):
                 or lw in ('third', 'thirds', 'quarter', 'quarters', 'halves', 'halve', 'twice', 'thrice'):
             continue                                 # "unchanged" is not "change", "tenth" is not ETH (2026-10-31), "thirds" is not eTHIRD (2026-11-07)
         if len(lw) >= 4:                             # a typo of a job or a coin?
-            v = difflib.get_close_matches(lw, list(VERB_OF), n=1, cutoff=0.74)   # 'swpa' -> swap
+            v = close_matches(lw, list(VERB_OF), n=1, cutoff=0.74)   # 'swpa' -> swap
             if v:                                    # ("i witdrew …" keeps its tense: "i withdraw" was a withdrawal again, review 2, 2026-11-28)
                 past = v[0] == 'withdraw' and lw.endswith('ew') and re.search(PAST_LEAD, msg[:wm.start()], re.I)
                 tools.append(VERB_OF[v[0]]); fixes.append((w, 'withdrew' if past else v[0])); continue
-            nm = difflib.get_close_matches(lw, list(COIN_NAMES), n=1, cutoff=0.8)       # 'etherium' -> ETH
+            nm = close_matches(lw, list(COIN_NAMES), n=1, cutoff=0.8)       # 'etherium' -> ETH
             if nm:
                 coins.append(COIN_NAMES[nm[0]]); fixes.append((w, COIN_NAMES[nm[0]])); continue
             names = {x.lower(): x for x in ecoins()}
-            c = difflib.get_close_matches(lw, list(names), n=1, cutoff=0.75)            # 'vsiu' -> vSUI, 'wbct' -> wBTC
+            c = close_matches(lw, list(names), n=1, cutoff=0.75)            # 'vsiu' -> vSUI, 'wbct' -> wBTC
             if c:
                 coins.append(names[c[0]]); fixes.append((w, names[c[0]])); continue
-            vn = difflib.get_close_matches(lw, ['aftermath', 'suilend', 'navi', 'perps', 'margin', 'matrixdock', 'ember', 'collateral'], n=1, cutoff=0.78)
+            vn = close_matches(lw, ['aftermath', 'suilend', 'navi', 'perps', 'margin', 'matrixdock', 'ember', 'collateral'], n=1, cutoff=0.78)
             if vn:                                   # 'aftremath' -> aftermath, 'perpz' -> perps
                 fixes.append((w, vn[0]))
     if re.search(r'\b(?:take|pull|get|cash|move)\b(?:\s+\w+){0,3}\s+out\b|\b(?:take|get|bring|want)\s+(?:\w+\s+){0,2}back\b', msg, re.I):
@@ -270,11 +271,15 @@ def intent_ask(msg, address, history=None):
         for typed, meant in p['fixes']:
             fixed = fix_word(fixed, typed, meant)
         try:                                          # the fixed words meet the read guard too, as in typo_chain: "i witdrew usdc from aftermath, lend
-            ai = read_guard(fixed, address) is GUARD_AI   # it on navi" is a report, never a card to sign (review 2, 2026-11-28)
+            g = read_guard(fixed, address)            # it on navi" is a report, never a card to sign (review 2, 2026-11-28)
         except Exception:
-            ai = False
-        if ai:
+            g = None
+        if g is GUARD_AI:
             return None
+        if isinstance(g, dict) and '_rewrite' not in g and (g.get('text') or g.get('widget')):
+            # its refusals and questions too: a typo'd verb hid the request from the whole guard, so "sennd 5 usdc to 0x…::usdc::USDC" sent
+            # coins to a coin type, lost for good, and "sennd 5 usdc to bob.sui except 1" sent all 5 (review 3, 2026-11-29)
+            return dict(g, text='I read %s. ' % ', '.join('"%s" as "%s"' % f for f in p['fixes']) + (g.get('text') or ''))
         try:                                         # a money step before or after an order — "swp 5 sui to usdc, deposti to perps and lnog
             os_ = (deposit_then_trade(fix_chain_typos(fixed), address, history) or ORDERSTEPS.reply(fix_chain_typos(fixed), address, history)) \
                 if not QUESTION_RE.search(msg) else None    # sui 3x" (scan 2026-11-14 C9), "sned 5 usdc to bob.sui then long eth $10": the
@@ -291,9 +296,9 @@ def intent_ask(msg, address, history=None):
             pass
         try:
             ms = send_reply(fixed, address, history) if not QUESTION_RE.search(msg) else None
-            if ms is None and SEND_VERB_RE.match(msg):
-                ms = send_reply(msg, address, history)    # the "typo" was a word like "fund": read it as written
-            if ms:
+            if ms is None and SEND_VERB_RE.match(msg) and not set(SEND_CHAIN_WORDS.findall(fixed.lower())) - set(SEND_CHAIN_WORDS.findall(msg.lower())):
+                ms = send_reply(msg, address, history)    # the "typo" was a word like "fund": read it as written — never when the fix made it
+            if ms:                                        # a step ("move half my sui to example.sui and ledn the rest" sent half, the rest dropped; 2026-11-29)
                 if ms.get('plan') or (ms.get('widget') or {}).get('type') == 'choose':
                     raw = send_reply(msg, address, history)    # the words as typed: a different reading means the fix decided it — say so (review P-26)
                     sig = lambda r: json.dumps([(r.get('plan') or {}).get('action'), [o.get('ask') for o in ((r.get('widget') or {}).get('options') or [])]], sort_keys=True, default=str)
@@ -386,9 +391,13 @@ def intent_ask(msg, address, history=None):
                 r = widget_reply(cmd, address, history)
                 w = (r or {}).get('widget') or {}
                 if w.get('type') == 'withdraw':
-                    if re.search(r'\bhalf\b|\d\s*%', msg) or AM.unread(msg):
-                        w['preset'] = None               # the rewritten command ("withdraw USDsui") preset ALL; the share typed wins (2026-10-31); "a fifth" is never all (RDR-V3)
-                    wd_preset(r, msg)                    # "withdraw half my usdc from navi": the rewrite dropped "half"; the user's words set the slider
+                    fx = fix_chain_typos(msg)            # a share misspelled ("withdraw a quater of my usdc") is read as that share and said back, as the
+                    if re.search(r'\bhalf\b|\d\s*%', fx) or AM.unread(fx) or chain_amount(fx)[0] == 'frac' or AM.share_of_share(fx):   # multi-step reader does (2026-11-30)
+                        w['preset'] = None               # the rewritten command ("withdraw USDsui") preset ALL; the share typed wins (2026-10-31); "a fifth" is never all (RDR-V3),
+                                                         # nor "a third / the third of my …" (wd_preset reads it, 2026-11-30)
+                    wd_preset(r, fx)                     # "withdraw half my usdc from navi": the rewrite dropped "half"; the user's words set the slider
+                    if fx != msg and w.get('preset') and chain_amount(fx)[0] == 'frac' and chain_amount(msg)[0] != 'frac':
+                        r['text'] = 'Read as: "%s". %s' % (fx, r.get('text') or '')
                 if am and w.get('type') == 'lend' and re.match(r'^\d', am.group(1)) and float(w.get('balance') or 0) < 0.01 and w.get('name'):
                     sl = lend_card(w.get('coin') or 'USDC', w['name'], address, float(am.group(1)))   # none of that coin: swap into it and lend (2026-11-01)
                     if sl and (sl.get('widget') or {}).get('type') == 'swaplend':
@@ -530,7 +539,7 @@ from .fallback import reply  # noqa: E402
 from .lending import (  # noqa: E402
     LEND_MKTS, coin_px, lend_card, lend_positions, lend_rows_for, lend_token, market_only, other_lent,
     wd_preset)
-from .chains import chain_parse, fix_chain_typos, inproto  # noqa: E402
+from .chains import chain_amount, chain_parse, fix_chain_typos, inproto  # noqa: E402
 from .cards import share_said  # noqa: E402
 from .marketnames import MARKET_WORDS, market_switch  # noqa: E402
-from .sends import SEND_VERB_RE, XW, send_reply, xw_parse  # noqa: E402
+from .sends import SEND_CHAIN_WORDS, SEND_VERB_RE, XW, send_reply, xw_parse  # noqa: E402

@@ -39,6 +39,33 @@ def _pw_coin(w):
         else (ckey(w) or lend_token(w))
 
 
+# "forward / wire" with money as the verb's own object (D1, 2026-11-30): an amount ("5 usdc", "$5 of sui"), all / half / max / everything of a
+# coin, or (my) <coin> — then "to …", "from …", "but keep …" or the end. Money words anywhere else are no send: "forward everything i said to
+# bob.sui", "forward the 5 usdc receipt to bob.sui", "forward my sui receipt to bob.sui" built sends (one of the whole wallet: review 2026-11-30)
+_FW_LEAD = re.compile(r'^\s*(?:(?:please|pls|plz|kindly)\s+)?(?:forward|wire)\s+(?:#+\s+)?', re.I)
+_FW_AMT = re.compile(r'(?:\$\s?\d+(?:\.\d+)?|\d+(?:\.\d+)?)(?:\s+(?:of\s+)?(?:(?:my|the)\s+)?(?P<c>(?!to\b|from\b)[A-Za-z][A-Za-z0-9]{1,9}))?', re.I)
+_FW_ALL = re.compile(r'(?:(?:all|half|max|everything)(?:\s+of)?\s+)?(?:(?:my|the)\s+)?(?P<c>[A-Za-z][A-Za-z0-9]{1,9})', re.I)
+_FW_END = re.compile(r'\s*(?:$|[,.!]|#|\b(?:to|from|out|but|except|keep|leave|minus|please|pls|thanks?|thx)\b)', re.I)
+
+
+def _fw_money(t):
+    """"forward 5 usdc to bob.sui", "wire all my usdc to bob.sui but keep 5": money is what is forwarded (names masked first)."""
+    nm = NAME_SPAN_RE.sub(lambda m: '#' * len(m.group(0)), t)
+    ld = _FW_LEAD.match(nm)
+    if not ld:
+        return False
+    rest = nm[ld.end():]
+    a = _FW_AMT.match(rest)
+    if a:
+        if a.group('c') and not (_pw_coin(a.group('c')) or a.group('c').lower() in ('usd', 'dollars', 'dollar', 'bucks')):
+            return False                              # ("forward 5 messages to bob.sui", "the 2 screenshots")
+    else:
+        a = _FW_ALL.match(rest)
+        if not a or not _pw_coin(a.group('c')):
+            return False                              # ("forward everything i said …", "forward the 5 usdc receipt …", "forward this …")
+    return bool(_FW_END.match(rest, a.end()))         # ("forward my sui receipt to bob.sui": a receipt, not the SUI)
+
+
 def plain_wording(t):
     """The same request in a wording the readers already know (2026-11-13). Words only: no wallet, no amounts added."""
     t0 = t
@@ -49,7 +76,9 @@ def plain_wording(t):
     t = re.sub(r'^\s*bal\s*[?.!]*\s*$', 'balance', t, flags=re.I)
     t = re.sub(r'^\s*stake\s*[?.!]*\s*$', 'stake sui', t, flags=re.I)
     if re.search(r'0x[0-9a-fA-F]{6,}|(?<![\w.])@?[a-z0-9-]+\.sui\b|(?<![\w@])@[a-z0-9-]{2,}\b', t, re.I):
-        t = re.sub(r'^\s*(?:tip|gift|donate)\s+(?=\S)', 'send ', t, flags=re.I)   # "tip 0.1 sui to 0x…": a send, like give / pay
+        t = re.sub(r'^(\s*(?:(?:please|pls|plz|kindly)\s+)?)(?:tip|gift|donate)\s+(?=\S)', r'\1send ', t, flags=re.I)   # "tip 0.1 sui to 0x…": a send, like give / pay
+        if _fw_money(t):                              # "forward / wire all my usdc to bob.sui but keep 5": a send, read like "tip" (it went to the AI)
+            t = re.sub(r'^(\s*(?:(?:please|pls|plz|kindly)\s+)?)(?:forward|wire)\s+(?=\S)', r'\1send ', t, flags=re.I)
     # the Send card, said loosely: "i want to send", "send some", "send coins to my friend" (the AI asked three questions in words)
     if re.match(r"^\s*(?:i(?:\s+(?:want|wanna|need|would\s+like)|'d\s+like|\s+d\s+like)\s+to\s+|let\s+me\s+|can\s+i\s+|how\s+do\s+i\s+)?(?:send|transfer)"
                 r"(?:\s+(?:some|something|money|funds?|coins?|tokens?|crypto|some\s+(?:money|coins?|crypto|funds?)))?"
